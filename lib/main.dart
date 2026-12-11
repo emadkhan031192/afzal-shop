@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -26,15 +28,20 @@ Future<void> main() async {
     FlutterError.dumpErrorToConsole(details);
     if (kDebugMode) debugPrintStack(stackTrace: details.stack);
   };
-  // Best-effort Firebase init. On Android this fails (web appId — see
-  // core/firebase_ready.dart) and the app simply runs fully offline.
-  // Never throws: FirebaseReadiness.ready stays false on failure.
-  await FirebaseReadiness.ensureInitialized();
+  // LAZY Firebase (Phase 3): runApp FIRST, then attempt Firebase in the
+  // background. Startup must not depend on Firebase at all — awaiting the
+  // init before the first frame left a blank screen on the user's phone
+  // and Android reported "keeps stopping". AuthGate / LoginPage listen to
+  // FirebaseReadiness.notifier and light up sign-in if it connects.
   try {
     runApp(const MyApp());
   } catch (e) {
     runApp(_StartupErrorApp(message: 'App failed to start.\n\n$e'));
   }
+  // Best-effort Firebase init, unawaited and time-boxed inside
+  // ensureInitialized (10 s). Never throws; on failure the app simply
+  // runs fully offline and the login page offers Continue Offline.
+  unawaited(FirebaseReadiness.ensureInitialized());
 }
 
 /// Readable fallback shown when the app cannot start at all.
@@ -97,24 +104,32 @@ class AuthGate extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!FirebaseReadiness.ready) return const LoginPage();
-    return StreamBuilder<User?>(
-      stream: FirebaseAuth.instance.authStateChanges(),
-      builder: (ctx, snap) {
-        if (snap.connectionState == ConnectionState.waiting) {
-          return const Scaffold(
-            body: Center(child: CircularProgressIndicator()),
-          );
-        }
-        final target = resolveAuthGateTarget(
-          firebaseReady: true,
-          signedIn: snap.data != null,
+    // Rebuilds when Firebase readiness changes (background init finishing
+    // after runApp) — sign-in lights up without a restart. The guard
+    // below still never touches FirebaseAuth while not ready.
+    return ValueListenableBuilder<bool>(
+      valueListenable: FirebaseReadiness.notifier,
+      builder: (context, firebaseReady, _) {
+        if (!firebaseReady) return const LoginPage();
+        return StreamBuilder<User?>(
+          stream: FirebaseAuth.instance.authStateChanges(),
+          builder: (ctx, snap) {
+            if (snap.connectionState == ConnectionState.waiting) {
+              return const Scaffold(
+                body: Center(child: CircularProgressIndicator()),
+              );
+            }
+            final target = resolveAuthGateTarget(
+              firebaseReady: true,
+              signedIn: snap.data != null,
+            );
+            if (target == AuthGateTarget.shop) {
+              final user = snap.data!;
+              return ShopShell(uid: user.uid, email: user.email ?? '');
+            }
+            return const LoginPage();
+          },
         );
-        if (target == AuthGateTarget.shop) {
-          final user = snap.data!;
-          return ShopShell(uid: user.uid, email: user.email ?? '');
-        }
-        return const LoginPage();
       },
     );
   }
@@ -134,6 +149,26 @@ class _LoginPageState extends State<LoginPage> {
   String? _info;
   bool _busy = false;
   bool _retrying = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // The background Firebase init (started after runApp) may finish while
+    // this page is showing — rebuild so the sign-in button lights up.
+    FirebaseReadiness.notifier.addListener(_onReadinessChanged);
+  }
+
+  void _onReadinessChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    FirebaseReadiness.notifier.removeListener(_onReadinessChanged);
+    _email.dispose();
+    _password.dispose();
+    super.dispose();
+  }
 
   /// Diagnostics line shown on the login page (never shows a secret).
   String get _firebaseStatus => FirebaseReadiness.ready
@@ -170,6 +205,17 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   Future<void> _forgotPassword() async {
+    // Audit fix (Phase 3): this previously called FirebaseAuth.instance
+    // with no readiness check — the button is disabled while offline, but
+    // the call itself must never run while Firebase is not ready.
+    if (!FirebaseReadiness.ready) {
+      setState(
+        () => _error =
+            'Firebase is not connected, so password reset is unavailable. '
+            'Use "Continue Offline" below, or tap "Retry connection".',
+      );
+      return;
+    }
     final email = _email.text.trim();
     if (email.isEmpty) {
       setState(
@@ -224,15 +270,23 @@ class _LoginPageState extends State<LoginPage> {
           padding: const EdgeInsets.all(24),
           children: [
             const SizedBox(height: 32),
-            const CircleAvatar(
-              radius: 36,
-              backgroundColor: ShopTheme.navy,
-              child: Text(
-                'A',
-                style: TextStyle(
-                  fontSize: 36,
-                  fontWeight: FontWeight.bold,
-                  color: Colors.white,
+            // Brand logo (assets/logo/afzal_e_services_logo.png). Falls
+            // back to the plain "A" avatar if the asset is ever missing,
+            // so a bad asset can never blank the login screen.
+            Image.asset(
+              'assets/logo/afzal_e_services_logo.png',
+              height: 72,
+              fit: BoxFit.contain,
+              errorBuilder: (_, _, _) => const CircleAvatar(
+                radius: 36,
+                backgroundColor: ShopTheme.navy,
+                child: Text(
+                  'A',
+                  style: TextStyle(
+                    fontSize: 36,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                  ),
                 ),
               ),
             ),
@@ -462,15 +516,45 @@ class _ShopShellState extends State<ShopShell> {
         listenable: _store,
         builder: (ctx, _) => Scaffold(
           appBar: AppBar(
-            title: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            title: Row(
               children: [
-                Text(_store.profile['name'] as String? ?? 'Afzal E Services'),
-                Text(
-                  widget.demo
-                      ? 'OFFLINE DEMO — local only, not synced'
-                      : widget.email,
-                  style: const TextStyle(fontSize: 11, color: Colors.white70),
+                // Logo text is dark navy, so it sits on a small white
+                // chip — on the navy's AppBar background it would vanish.
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Image.asset(
+                    'assets/logo/afzal_e_services_logo.png',
+                    height: 24,
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _store.profile['name'] as String? ?? 'Afzal E Services',
+                      ),
+                      Text(
+                        widget.demo
+                            ? 'OFFLINE DEMO — local only, not synced'
+                            : widget.email,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Colors.white70,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),

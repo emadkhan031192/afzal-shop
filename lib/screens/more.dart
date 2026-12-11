@@ -5,6 +5,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../core/logic.dart';
+import '../core/printing_rates.dart';
 import '../core/theme.dart';
 import '../data/store.dart';
 
@@ -75,7 +76,9 @@ class CustomersPage extends StatelessWidget {
       child: Scaffold(
         appBar: AppBar(title: const Text('Customers & Khata')),
         body: store.col('customers').isEmpty
-            ? Ui.empty('No customers yet — they are added from a sale.')
+            ? Ui.empty(
+                'No customers yet — they are added from a sale, or with + below.',
+              )
             : ListView.builder(
                 itemCount: store.col('customers').length,
                 itemBuilder: (ctx, i) {
@@ -85,7 +88,13 @@ class CustomersPage extends StatelessWidget {
                   return ListTile(
                     leading: const CircleAvatar(child: Icon(Icons.person)),
                     title: Text(c['name'] as String? ?? ''),
-                    subtitle: Text(phone),
+                    subtitle: Text(
+                      [
+                        if (phone.isNotEmpty) phone,
+                        if ((c['address'] as String? ?? '').isNotEmpty)
+                          c['address'] as String,
+                      ].join(' · '),
+                    ),
                     trailing: Text(
                       'Due ${rs(bal)}',
                       style: TextStyle(
@@ -97,8 +106,111 @@ class CustomersPage extends StatelessWidget {
                   );
                 },
               ),
+        floatingActionButton: FloatingActionButton(
+          onPressed: () => _editCustomerDialog(context, store, null),
+          tooltip: 'Add customer',
+          child: const Icon(Icons.person_add),
+        ),
       ),
     );
+  }
+
+  /// Add (customer == null) or edit a permanent customer manually,
+  /// without making a sale. Saving merges by phone — it never duplicates
+  /// an existing customer with the same phone number.
+  Future<void> _editCustomerDialog(
+    BuildContext context,
+    ShopStore store,
+    Map<String, dynamic>? customer,
+  ) async {
+    final name = TextEditingController(
+      text: customer?['name'] as String? ?? '',
+    );
+    final phone = TextEditingController(
+      text: customer?['phone'] as String? ?? '',
+    );
+    final address = TextEditingController(
+      text: customer?['address'] as String? ?? '',
+    );
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(customer == null ? 'Add customer' : 'Edit customer'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(controller: name, decoration: Ui.dec('Name')),
+            const SizedBox(height: 8),
+            TextField(
+              controller: phone,
+              keyboardType: TextInputType.phone,
+              decoration: Ui.dec('Phone (03xx…)'),
+            ),
+            const SizedBox(height: 8),
+            TextField(controller: address, decoration: Ui.dec('Address')),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || name.text.trim().isEmpty) return;
+    if (customer == null) {
+      await store.saveCustomer(
+        name: name.text,
+        phone: phone.text,
+        address: address.text,
+      );
+    } else {
+      // Direct edit (not a sale): overwrite the fields, never add to the
+      // balance. Phone changes still merge by phone on the next sale.
+      await store.update('customers', customer['id'] as String, {
+        'name': name.text.trim(),
+        'phone': phone.text.trim(),
+        'address': address.text.trim(),
+      });
+    }
+    if (context.mounted) {
+      Ui.snack(context, 'Customer saved.');
+    }
+  }
+
+  Future<void> _deleteCustomer(
+    BuildContext context,
+    ShopStore store,
+    Map<String, dynamic> c,
+  ) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete customer?'),
+        content: Text(
+          'Delete ${c['name']} permanently? Their sales stay in Reports, '
+          'but the khata balance is lost.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await store.remove('customers', c['id'] as String);
+    }
   }
 
   Future<void> _customerSheet(
@@ -121,7 +233,43 @@ class CustomersPage extends StatelessWidget {
               style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
             ),
             Text('Balance due: ${rs(bal)}'),
+            if ((c['address'] as String? ?? '').isNotEmpty)
+              Text('Address: ${c['address']}'),
+            if (((c['totalSpent'] as num?)?.toDouble() ?? 0) > 0)
+              Text(
+                'Total spent: ${rs((c['totalSpent'] as num?)?.toDouble() ?? 0)}'
+                ' · Last visit: ${c['lastVisit'] as String? ?? '—'}',
+              ),
             const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      await _editCustomerDialog(context, store, c);
+                    },
+                    icon: const Icon(Icons.edit, size: 18),
+                    label: const Text('Edit'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      await _deleteCustomer(context, store, c);
+                    },
+                    icon: const Icon(Icons.delete_outline, size: 18),
+                    label: const Text('Delete'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.red,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
             Row(
               children: [
                 Expanded(
@@ -421,6 +569,7 @@ class PrintingPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final store = _store(context);
+    final card = store.printRateCard;
     return StorePage(
       store: store,
       child: Scaffold(
@@ -435,26 +584,58 @@ class PrintingPage extends StatelessWidget {
                 style: TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
-            ...kPrintTypes.map(
-              (t) => ListTile(
-                leading: const Icon(Icons.print),
-                title: Text(t),
-                trailing: Text(
-                  rs((store.printRates[t] as num?)?.toDouble() ?? 0),
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-                onTap: () async {
-                  final rate = await Ui.moneyPrompt(
-                    context,
-                    title: 'Rate — $t',
-                    initial: (store.printRates[t] as num?)?.toDouble() ?? 0,
-                  );
-                  if (rate == null) return;
-                  store.printRates[t] = rate;
-                  await store.saveProfile();
-                },
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 16),
+              child: Text(
+                '"Large" means a large quantity — 6+ pages — not paper size. '
+                'Changing a rate changes future bills only; old bills keep '
+                'their saved total.',
+                style: TextStyle(color: ShopTheme.muted, fontSize: 12),
               ),
             ),
+            // Tiered A4 rates (editable in Settings → Printing Rates too).
+            ListTile(
+              leading: const Icon(Icons.print),
+              title: const Text('B/W A4'),
+              subtitle: const Text('Tiered: pages 1–5, then 6+'),
+              trailing: Text(
+                'Rs ${card.bwTier1.toStringAsFixed(0)} · Rs ${card.bwTier2.toStringAsFixed(0)}',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              onTap: () => _editTieredRates(context, store),
+            ),
+            ListTile(
+              leading: const Icon(Icons.print),
+              title: const Text('Colour A4'),
+              subtitle: const Text('Tiered: pages 1–5, then 6+'),
+              trailing: Text(
+                'Rs ${card.colourTier1.toStringAsFixed(0)} · Rs ${card.colourTier2.toStringAsFixed(0)}',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              onTap: () => _editTieredRates(context, store),
+            ),
+            ...kPrintTypes
+                .where((t) => printKindForType(t) == null)
+                .map(
+                  (t) => ListTile(
+                    leading: const Icon(Icons.print),
+                    title: Text(t),
+                    trailing: Text(
+                      rs((store.printRates[t] as num?)?.toDouble() ?? 0),
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    onTap: () async {
+                      final rate = await Ui.moneyPrompt(
+                        context,
+                        title: 'Rate — $t',
+                        initial: (store.printRates[t] as num?)?.toDouble() ?? 0,
+                      );
+                      if (rate == null) return;
+                      store.printRates[t] = rate;
+                      await store.saveProfile();
+                    },
+                  ),
+                ),
             const Divider(),
             const Padding(
               padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
@@ -469,8 +650,15 @@ class PrintingPage extends StatelessWidget {
                   (j) => ListTile(
                     title: Text(j['desc'] as String? ?? ''),
                     subtitle: Text(
-                      '${j['customer'] ?? ''} · ${j['date'] ?? ''}',
+                      [
+                        if ((j['source'] as String? ?? '').isNotEmpty)
+                          j['source'] as String,
+                        if ((j['breakdown'] as String? ?? '').isNotEmpty)
+                          j['breakdown'] as String,
+                        '${j['customer'] ?? ''} · ${j['date'] ?? ''}',
+                      ].join('\n'),
                     ),
+                    isThreeLine: (j['breakdown'] as String? ?? '').isNotEmpty,
                     trailing: Text(rs((j['amount'] as num?)?.toDouble() ?? 0)),
                   ),
                 ),
@@ -478,52 +666,282 @@ class PrintingPage extends StatelessWidget {
         ),
         floatingActionButton: FloatingActionButton(
           onPressed: () async {
-            final type = await showDialog<String>(
+            await showDialog<void>(
               context: context,
-              builder: (ctx) => SimpleDialog(
-                title: const Text('Quick print sale'),
-                children: [
-                  for (final t in kPrintTypes)
-                    SimpleDialogOption(
-                      onPressed: () => Navigator.pop(ctx, t),
-                      child: Text(t),
-                    ),
-                ],
-              ),
+              builder: (ctx) => _PrintJobDialog(store: store),
             );
-            if (type == null) return;
-            final qty = await Ui.moneyPrompt(
-              context,
-              title: 'Quantity — $type',
-              initial: 1,
-            );
-            if (qty == null) return;
-            final rate = (store.printRates[type] as num?)?.toDouble() ?? 0;
-            final amount = rate * qty.toInt();
-            await store.createSale({
-              'type': 'printing',
-              'desc': type,
-              'customer': '',
-              'phone': '',
-              'amount': amount,
-              'profit': amount,
-              'qty': qty.toInt(),
-              'date': Ui.todayKey(),
-              'ts': DateTime.now().millisecondsSinceEpoch,
-            });
-            await store.add('printing', {
-              'ptype': type,
-              'desc': '$type × ${qty.toInt()}',
-              'customer': '',
-              'amount': amount,
-              'date': Ui.todayKey(),
-              'ts': DateTime.now().millisecondsSinceEpoch,
-            });
-            if (context.mounted) Ui.snack(context, 'Printing sale saved.');
           },
+          tooltip: 'Quick print sale',
           child: const Icon(Icons.add),
         ),
       ),
+    );
+  }
+
+  /// Edit the four tiered A4 rates (B&W 1–5 / 6+, Colour 1–5 / 6+).
+  Future<void> _editTieredRates(BuildContext context, ShopStore store) async {
+    final card = store.printRateCard;
+    final bw1 = TextEditingController(text: card.bwTier1.toStringAsFixed(0));
+    final bw2 = TextEditingController(text: card.bwTier2.toStringAsFixed(0));
+    final c1 = TextEditingController(text: card.colourTier1.toStringAsFixed(0));
+    final c2 = TextEditingController(text: card.colourTier2.toStringAsFixed(0));
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Printing rates — A4'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              '"Large" = 6+ pages, not paper size.',
+              style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: bw1,
+              keyboardType: TextInputType.number,
+              decoration: Ui.dec('B/W — pages 1–5 (Rs/page)'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: bw2,
+              keyboardType: TextInputType.number,
+              decoration: Ui.dec('B/W — pages 6+ (Rs/page)'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: c1,
+              keyboardType: TextInputType.number,
+              decoration: Ui.dec('Colour — pages 1–5 (Rs/page)'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: c2,
+              keyboardType: TextInputType.number,
+              decoration: Ui.dec('Colour — pages 6+ (Rs/page)'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    store.printRateCard = PrintRateCard(
+      bwTier1: double.tryParse(bw1.text) ?? card.bwTier1,
+      bwTier2: double.tryParse(bw2.text) ?? card.bwTier2,
+      colourTier1: double.tryParse(c1.text) ?? card.colourTier1,
+      colourTier2: double.tryParse(c2.text) ?? card.colourTier2,
+    );
+    await store.saveProfile();
+    if (context.mounted) Ui.snack(context, 'Printing rates saved.');
+  }
+}
+
+/// Quick print sale dialog: type, pages, "Same rate for all pages" flat
+/// switch, source (WhatsApp / Walk-in / USB), live total + breakdown.
+/// B/W A4 and Colour A4 are tiered; other types are priced per unit from
+/// the legacy rate card. WhatsApp jobs cost at least Rs 20.
+class _PrintJobDialog extends StatefulWidget {
+  const _PrintJobDialog({required this.store});
+  final ShopStore store;
+
+  @override
+  State<_PrintJobDialog> createState() => _PrintJobDialogState();
+}
+
+class _PrintJobDialogState extends State<_PrintJobDialog> {
+  String _type = 'B/W A4';
+  int _pages = 1;
+  bool _flatRate = false;
+  PrintSource _source = PrintSource.walkIn;
+  final _pagesCtrl = TextEditingController(text: '1');
+
+  ShopStore get store => widget.store;
+
+  PrintKind? get _kind => printKindForType(_type);
+
+  PrintPrice? get _price {
+    final kind = _kind;
+    if (kind == null) return null;
+    return computePrintPrice(
+      kind: kind,
+      pages: _pages,
+      flatRate: _flatRate,
+      rates: store.printRateCard,
+      source: _source,
+    );
+  }
+
+  double get _total {
+    final p = _price;
+    if (p != null) return p.total;
+    return ((store.printRates[_type] as num?)?.toDouble() ?? 0) * _pages;
+  }
+
+  @override
+  void dispose() {
+    _pagesCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final price = _price;
+    // Live example on the form (B&W 8 pages): tiered Rs 130, flat Rs 160.
+    final example = computePrintPrice(
+      kind: PrintKind.bw,
+      pages: 8,
+      flatRate: false,
+      rates: store.printRateCard,
+    );
+    final exampleFlat = computePrintPrice(
+      kind: PrintKind.bw,
+      pages: 8,
+      flatRate: true,
+      rates: store.printRateCard,
+    );
+    return AlertDialog(
+      title: const Text('Quick print sale'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            DropdownButtonFormField<String>(
+              initialValue: _type,
+              decoration: Ui.dec('Printing type'),
+              items: [
+                for (final t in kPrintTypes)
+                  DropdownMenuItem(value: t, child: Text(t)),
+              ],
+              onChanged: (v) => setState(() => _type = v ?? 'B/W A4'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _pagesCtrl,
+              keyboardType: TextInputType.number,
+              decoration: Ui.dec('Pages / Quantity'),
+              onChanged: (v) => setState(() => _pages = int.tryParse(v) ?? 0),
+            ),
+            if (_kind != null)
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Same rate for all pages'),
+                subtitle: const Text(
+                  'OFF = tiered (first 5 pages at tier 1, rest at tier 2). '
+                  'ON = every page at the first-tier rate.',
+                ),
+                value: _flatRate,
+                onChanged: (v) => setState(() => _flatRate = v),
+              ),
+            DropdownButtonFormField<PrintSource>(
+              initialValue: _source,
+              decoration: Ui.dec('Source'),
+              items: [
+                for (final s in PrintSource.values)
+                  DropdownMenuItem(value: s, child: Text(s.label)),
+              ],
+              onChanged: (v) =>
+                  setState(() => _source = v ?? PrintSource.walkIn),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: ShopTheme.navy.withValues(alpha: .08),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Total: ${rs(_total)}',
+                    style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  if (price != null) ...price.lines.map((l) => Text(l)),
+                  if (_kind == null)
+                    Text(
+                      '${rs((store.printRates[_type] as num?)?.toDouble() ?? 0)} × $_pages',
+                    ),
+                  if (_source == PrintSource.whatsapp)
+                    const Text(
+                      'Minimum charge Rs 20 per WhatsApp print job.',
+                      style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+                    ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Example — B/W 8 pages: tiered ${rs(example.total)} '
+                    '(${example.lines.join(', ')}), '
+                    'flat ${rs(exampleFlat.total)}.',
+                    style: const TextStyle(
+                      color: ShopTheme.muted,
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _pages <= 0
+              ? null
+              : () async {
+                  final amount = _total;
+                  final breakdown = price?.lines.join('  ·  ') ?? '';
+                  final desc = _kind != null
+                      ? '$_type × $_pages pages'
+                      : '$_type × $_pages';
+                  await store.createSale({
+                    'type': 'printing',
+                    'desc': breakdown.isEmpty ? desc : '$desc ($breakdown)',
+                    'customer': '',
+                    'phone': '',
+                    'amount': amount,
+                    'profit': amount,
+                    'qty': _pages,
+                    'date': Ui.todayKey(),
+                    'ts': DateTime.now().millisecondsSinceEpoch,
+                  });
+                  await store.add('printing', {
+                    'ptype': _type,
+                    'desc': desc,
+                    'breakdown': breakdown,
+                    'source': _source.label,
+                    'flatRate': _flatRate,
+                    'pages': _pages,
+                    'customer': '',
+                    'amount': amount,
+                    'date': Ui.todayKey(),
+                    'ts': DateTime.now().millisecondsSinceEpoch,
+                  });
+                  if (context.mounted) {
+                    Navigator.pop(context);
+                    Ui.snack(context, 'Printing sale saved — ${rs(amount)}.');
+                  }
+                },
+          child: const Text('Save sale'),
+        ),
+      ],
     );
   }
 }
@@ -906,6 +1324,10 @@ class _SettingsPageState extends State<SettingsPage> {
   late TextEditingController _address;
   late TextEditingController _phone;
   late TextEditingController _tagline;
+  late TextEditingController _bw1;
+  late TextEditingController _bw2;
+  late TextEditingController _c1;
+  late TextEditingController _c2;
 
   @override
   void didChangeDependencies() {
@@ -915,6 +1337,11 @@ class _SettingsPageState extends State<SettingsPage> {
     _address = TextEditingController(text: p['address'] as String? ?? '');
     _phone = TextEditingController(text: p['phone'] as String? ?? '');
     _tagline = TextEditingController(text: p['tagline'] as String? ?? '');
+    final card = _store(context).printRateCard;
+    _bw1 = TextEditingController(text: card.bwTier1.toStringAsFixed(0));
+    _bw2 = TextEditingController(text: card.bwTier2.toStringAsFixed(0));
+    _c1 = TextEditingController(text: card.colourTier1.toStringAsFixed(0));
+    _c2 = TextEditingController(text: card.colourTier2.toStringAsFixed(0));
   }
 
   @override
@@ -954,6 +1381,80 @@ class _SettingsPageState extends State<SettingsPage> {
               if (mounted) Ui.snack(context, 'Shop profile saved.');
             },
             child: const Text('Save profile'),
+          ),
+          const Divider(height: 32),
+          const Text(
+            'Printing Rates — A4 (Rs per page)',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            '"Large" means a large quantity — 6+ pages — not paper size. '
+            'Changing a rate changes future bills only; old bills keep '
+            'their saved total.',
+            style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _bw1,
+                  keyboardType: TextInputType.number,
+                  decoration: Ui.dec('B/W — pages 1–5'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  controller: _bw2,
+                  keyboardType: TextInputType.number,
+                  decoration: Ui.dec('B/W — pages 6+'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _c1,
+                  keyboardType: TextInputType.number,
+                  decoration: Ui.dec('Colour — pages 1–5'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  controller: _c2,
+                  keyboardType: TextInputType.number,
+                  decoration: Ui.dec('Colour — pages 6+'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Example — B/W 8 pages: tiered ${rs(computePrintPrice(kind: PrintKind.bw, pages: 8, flatRate: false, rates: store.printRateCard).total)}, '
+            'flat ${rs(computePrintPrice(kind: PrintKind.bw, pages: 8, flatRate: true, rates: store.printRateCard).total)}. '
+            'WhatsApp print jobs cost at least Rs 20.',
+            style: const TextStyle(color: ShopTheme.muted, fontSize: 12),
+          ),
+          const SizedBox(height: 12),
+          FilledButton(
+            onPressed: () async {
+              final card = store.printRateCard;
+              store.printRateCard = PrintRateCard(
+                bwTier1: double.tryParse(_bw1.text) ?? card.bwTier1,
+                bwTier2: double.tryParse(_bw2.text) ?? card.bwTier2,
+                colourTier1: double.tryParse(_c1.text) ?? card.colourTier1,
+                colourTier2: double.tryParse(_c2.text) ?? card.colourTier2,
+              );
+              await store.saveProfile();
+              if (mounted) Ui.snack(context, 'Printing rates saved.');
+            },
+            child: const Text('Save printing rates'),
           ),
           const Divider(height: 32),
           const Text(

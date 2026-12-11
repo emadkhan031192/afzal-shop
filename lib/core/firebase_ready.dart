@@ -1,5 +1,6 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
 
 /// Firebase readiness — the fix for "app not opening on mobile".
 ///
@@ -13,11 +14,22 @@ import 'package:firebase_core/firebase_core.dart';
 /// throws `core/no-app` and the app crashes or sticks on the white loading
 /// spinner.
 ///
-/// FIX: [ready] is true ONLY after a successful `initializeApp`. Nothing in
-/// the app touches `FirebaseAuth` / `FirebaseFirestore` while [ready] is
-/// false — `AuthGate` shows the login page in offline mode instead, and
-/// `ShopStore` uses in-memory/local data only. The app therefore always
-/// opens, with or without Firebase.
+/// FIX (Phase 2): [ready] is true ONLY after a successful `initializeApp`.
+/// Nothing in the app touches `FirebaseAuth` / `FirebaseFirestore` while
+/// [ready] is false — `AuthGate` shows the login page in offline mode
+/// instead, and `ShopStore` uses in-memory/local data only.
+///
+/// FIX (Phase 3 — lazy init): `main()` used to `await
+/// ensureInitialized()` BEFORE `runApp`. On the user's phone (Vgotel Note
+/// 23, Android 14) the app still said "keeps stopping" on open: a
+/// slow/failing Firebase init before the first frame leaves a blank screen
+/// long enough for Android to report the app as not responding. Startup
+/// therefore must NOT depend on Firebase at all: `main()` calls `runApp`
+/// immediately and kicks `ensureInitialized()` off in the background
+/// (unawaited). [notifier] lets `AuthGate` / `LoginPage` rebuild the moment
+/// Firebase does connect, so sign-in lights up without a restart. Firebase
+/// is only ever *attempted* at startup in the background; the only
+/// user-triggered attempts are "Retry connection" / "Sign in".
 ///
 /// ---------------------------------------------------------------------------
 /// ANDROID REGISTRATION — STILL REQUIRED FOR REAL SYNC:
@@ -45,26 +57,41 @@ class FirebaseReadiness {
   /// True only after a successful `Firebase.initializeApp`.
   static bool get ready => _ready;
 
+  /// Notifies listeners (AuthGate, LoginPage) when readiness changes, so
+  /// the UI can enable sign-in the moment a background init succeeds —
+  /// without a restart and without polling.
+  static final ValueNotifier<bool> notifier = ValueNotifier<bool>(false);
+
+  static void _setReady(bool value) {
+    if (_ready == value) return;
+    _ready = value;
+    notifier.value = value;
+  }
+
   /// Best-effort initialisation. Never throws: on failure [ready] stays
   /// false and the app runs fully offline. Safe to call again (retry) —
-  /// a second call is a no-op once initialised.
+  /// a second call is a no-op once initialised, and re-attempts while not
+  /// ready. A 10 s timeout bounds a hung init so it can never stall the
+  /// app: a timeout is treated exactly like a failure (offline mode).
   static Future<void> ensureInitialized() async {
     if (_ready) return;
     if (Firebase.apps.isNotEmpty) {
-      _ready = true;
+      _setReady(true);
       return;
     }
     try {
-      await Firebase.initializeApp(options: firebaseOptions);
+      await Firebase.initializeApp(options: firebaseOptions)
+          .timeout(const Duration(seconds: 10));
       // Offline-first: Firestore persistent cache enabled.
       FirebaseFirestore.instance.settings = const Settings(
         persistenceEnabled: true,
       );
-      _ready = true;
+      _setReady(true);
     } catch (_) {
-      // No Firebase (offline / wrong appId for this platform): the app
-      // still opens in offline mode; sign-in is retried from the login page.
-      _ready = false;
+      // No Firebase (offline / wrong appId for this platform / timeout):
+      // the app still opens in offline mode; sign-in is retried from the
+      // login page.
+      _setReady(false);
     }
   }
 }

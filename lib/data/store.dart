@@ -4,8 +4,10 @@ import 'dart:convert';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
 
+import '../core/customers.dart';
 import '../core/firebase_ready.dart';
 import '../core/logic.dart';
+import '../core/printing_rates.dart';
 import '../core/theme.dart';
 
 /// Collections stored under `users/{uid}/...` in Firestore.
@@ -119,6 +121,13 @@ class ShopStore extends ChangeNotifier {
   };
   Map<String, dynamic> etRates = {'send': 10.0, 'withdraw': 20.0};
   Map<String, dynamic> printRates = {for (final t in kPrintTypes) t: 0.0};
+
+  /// Tiered printing rate card (Phase 3): B&W 20/10, Colour 25/20 —
+  /// editable in Settings → Printing Rates, never hard-coded into a bill.
+  /// The legacy per-type [printRates] still prices the other print types
+  /// (Photo Print, Photocopy, …) per unit; B/W A4 and Colour A4 are priced
+  /// from this card via computePrintPrice.
+  PrintRateCard printRateCard = const PrintRateCard();
   String thankYouTemplate = 'classic';
 
   List<Map<String, dynamic>> col(String name) => _cols[name] ?? [];
@@ -186,6 +195,11 @@ class ShopStore extends ChangeNotifier {
       if (d['printRates'] is Map) {
         printRates = Map<String, dynamic>.from(d['printRates'] as Map);
       }
+      if (d['printRateCard'] is Map) {
+        printRateCard = PrintRateCard.fromMap(
+          Map<String, dynamic>.from(d['printRateCard'] as Map),
+        );
+      }
       if (d['thankYouTemplate'] is String) {
         thankYouTemplate = d['thankYouTemplate'] as String;
       }
@@ -199,6 +213,7 @@ class ShopStore extends ChangeNotifier {
       'services': services,
       'etRates': etRates,
       'printRates': printRates,
+      'printRateCard': printRateCard.toMap(),
       'thankYouTemplate': thankYouTemplate,
     }, SetOptions(merge: true));
   }
@@ -316,6 +331,48 @@ class ShopStore extends ChangeNotifier {
         lastSyncFailed = true;
       }
     }
+  }
+
+  // ---------- permanent customers (Phase 3) ----------
+
+  /// Search permanent customers by name or phone (from 2 letters).
+  List<Map<String, dynamic>> findCustomers(String query) =>
+      searchCustomers(col('customers'), query);
+
+  /// Creates or updates a permanent customer, MERGED BY PHONE NUMBER:
+  /// a sale for a phone that already exists updates that customer (name /
+  /// address / last payment refreshed, balance + total spent accumulate)
+  /// instead of creating a duplicate row. Returns the customer id.
+  /// A customer with no phone merges by exact name instead.
+  Future<String> saveCustomer({
+    required String name,
+    String phone = '',
+    String address = '',
+    double balanceDelta = 0,
+    double spentDelta = 0,
+    String payment = '',
+  }) async {
+    final incoming = {
+      'name': name.trim(),
+      'phone': phone.trim(),
+      'address': address.trim(),
+      'balance': balanceDelta,
+      'totalSpent': spentDelta,
+      'lastPayment': payment,
+      'lastVisit': Ui.todayKey(),
+      'date': Ui.todayKey(),
+    };
+    final existing = findMergeTarget(col('customers'), incoming);
+    if (existing != null) {
+      final merged = mergeCustomerRecord(existing, incoming);
+      await update('customers', existing['id'] as String, merged);
+      return existing['id'] as String;
+    }
+    return add('customers', {
+      ...incoming,
+      'balance': balanceDelta,
+      'totalSpent': spentDelta,
+    });
   }
 
   // ---------- sales / orders ----------
@@ -469,6 +526,7 @@ class ShopStore extends ChangeNotifier {
       'services': services,
       'etRates': etRates,
       'printRates': printRates,
+      'printRateCard': printRateCard.toMap(),
       'thankYouTemplate': thankYouTemplate,
       for (final c in kCollections) c: col(c),
     };
@@ -490,6 +548,11 @@ class ShopStore extends ChangeNotifier {
     }
     if (data['printRates'] is Map) {
       printRates = Map<String, dynamic>.from(data['printRates'] as Map);
+    }
+    if (data['printRateCard'] is Map) {
+      printRateCard = PrintRateCard.fromMap(
+        Map<String, dynamic>.from(data['printRateCard'] as Map),
+      );
     }
     for (final c in kCollections) {
       if (data[c] is List) {

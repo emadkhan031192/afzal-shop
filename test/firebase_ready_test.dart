@@ -99,4 +99,24 @@ void main() {
       );
     });
   });
+
+  group('lazy init — Firebase-not-ready never crashes the app', () {
+    test(
+      'ensureInitialized never throws and stays not-ready without Firebase',
+      () async {
+        // In the test environment there is no Firebase app (same as the
+        // user's phone with the web appId): init must fail softly, never
+        // throw, and ready must stay false so AuthGate shows LoginPage.
+        await FirebaseReadiness.ensureInitialized();
+        expect(FirebaseReadiness.ready, isFalse);
+        expect(FirebaseReadiness.notifier.value, isFalse);
+      },
+    );
+
+    test('ensureInitialized is safe to call twice (retry path)', () async {
+      await FirebaseReadiness.ensureInitialized();
+      await FirebaseReadiness.ensureInitialized();
+      expect(FirebaseReadiness.ready, isFalse);
+    });
+  });
 }

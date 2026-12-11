@@ -376,6 +376,11 @@ class _QrPrintPageState extends State<QrPrintPage> {
                         itemCount: previewLabels.length,
                         itemBuilder: (ctx, i) {
                           final item = previewLabels[i];
+                          // Small layout: stacked — name up to 3 lines, no
+                          // truncation (v16.1 fix, mirrors the PDF).
+                          final nameLines = _layout == QrLabelLayout.small
+                              ? 3
+                              : 2;
                           return Container(
                             decoration: BoxDecoration(
                               border: _cutGuides
@@ -386,15 +391,16 @@ class _QrPrintPageState extends State<QrPrintPage> {
                             child: Column(
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
-                                QrImageView(
-                                  data: item.qrData,
-                                  size: _layout == QrLabelLayout.large
-                                      ? 52
-                                      : 30,
-                                ),
+                                if (item.codeKind != LabelCodeKind.barcode)
+                                  QrImageView(
+                                    data: item.qrData,
+                                    size: _layout == QrLabelLayout.large
+                                        ? 52
+                                        : 30,
+                                  ),
                                 Text(
                                   item.name,
-                                  maxLines: 1,
+                                  maxLines: nameLines,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                     fontSize: _layout == QrLabelLayout.large
@@ -411,7 +417,20 @@ class _QrPrintPageState extends State<QrPrintPage> {
                                       if (_showPrice && item.sellPrice > 0)
                                         rs(item.sellPrice),
                                     ].join(' · '),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.visible,
+                                    softWrap: false,
                                     style: const TextStyle(fontSize: 6),
+                                  ),
+                                // Barcode strip at the bottom, full width
+                                // (preview bars only — the PDF carries the
+                                // real scannable Code128).
+                                if (item.codeKind != LabelCodeKind.qr)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 2),
+                                    child: _BarcodePreviewStrip(
+                                      code: item.code,
+                                    ),
                                   ),
                               ],
                             ),
@@ -815,6 +834,36 @@ class _QrPrintPageState extends State<QrPrintPage> {
             }),
         ],
       ),
+    );
+  }
+}
+
+/// Preview-only barcode strip: deterministic black/white bars derived
+/// from the code, so the on-screen preview shows where the barcode goes.
+/// The PDF itself carries the real scannable Code128 (see qr_printing.dart).
+class _BarcodePreviewStrip extends StatelessWidget {
+  const _BarcodePreviewStrip({required this.code});
+  final String code;
+
+  @override
+  Widget build(BuildContext context) {
+    final bars = <Widget>[];
+    var black = true;
+    for (final rune in code.runes) {
+      final w = (rune % 3) + 1;
+      bars.add(
+        Container(
+          width: w.toDouble(),
+          height: 10,
+          color: black ? Colors.black : Colors.white,
+        ),
+      );
+      black = !black;
+    }
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: Row(mainAxisAlignment: MainAxisAlignment.center, children: bars),
     );
   }
 }

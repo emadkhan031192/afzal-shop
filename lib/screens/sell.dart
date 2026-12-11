@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../core/logic.dart';
+import '../core/printing_rates.dart';
 import '../core/theme.dart';
 import '../data/store.dart';
 import '../widgets/thank_you.dart';
@@ -49,12 +50,28 @@ class _SellScreenState extends State<SellScreen> {
   final List<Map<String, dynamic>> _cart = [];
   final _customer = TextEditingController();
   final _phone = TextEditingController();
+  final _address = TextEditingController();
   final _search = TextEditingController();
   String _payment = 'Cash';
   double _advance = 0;
   double _discount = 0;
+  // "Save this customer permanently" — ticked by default; untick for a
+  // one-time walk-in customer whose details should NOT be kept.
+  bool _saveCustomer = true;
+  // Filled when a suggestion is tapped: balance due / total spent / last
+  // visit of the matched permanent customer.
+  String? _customerInfo;
 
   ShopStore get store => widget.store;
+
+  @override
+  void dispose() {
+    _customer.dispose();
+    _phone.dispose();
+    _address.dispose();
+    _search.dispose();
+    super.dispose();
+  }
 
   double get _subtotal => _cart.fold(
     0,
@@ -154,6 +171,31 @@ class _SellScreenState extends State<SellScreen> {
       ),
     );
     if (type == null) return;
+    final kind = printKindForType(type);
+    if (kind != null) {
+      // B/W A4 / Colour A4: tiered pricing (first 5 pages tier 1, rest
+      // tier 2). The cart row carries the priced total + breakdown.
+      final pages = await Ui.moneyPrompt(
+        context,
+        title: 'Pages — $type',
+        initial: 1,
+      );
+      if (pages == null) return;
+      final price = computePrintPrice(
+        kind: kind,
+        pages: pages.toInt(),
+        flatRate: false,
+        rates: store.printRateCard,
+      );
+      _addRow({
+        'kind': 'printing',
+        'name': '$type × ${price.pages} pages',
+        'price': price.total,
+        'qty': 1,
+        'note': price.lines.join('  ·  '),
+      });
+      return;
+    }
     final rate = (store.printRates[type] as num?)?.toDouble() ?? 0;
     final qty = await Ui.moneyPrompt(
       context,
@@ -343,23 +385,18 @@ class _SellScreenState extends State<SellScreen> {
       }
     }
 
-    if (customer.isNotEmpty) {
-      final existing = store
-          .col('customers')
-          .where((c) => (c['phone'] as String?) == phone && phone.isNotEmpty);
-      if (existing.isEmpty) {
-        await store.add('customers', {
-          'name': customer,
-          'phone': phone,
-          'balance': _balance,
-          'date': date,
-        });
-      } else if (_balance > 0) {
-        final c = existing.first;
-        await store.update('customers', c['id'] as String, {
-          'balance': ((c['balance'] as num?)?.toDouble() ?? 0) + _balance,
-        });
-      }
+    // Permanent customer: ticked by default; untick for a one-time
+    // walk-in. Merged BY PHONE NUMBER — an existing phone updates the
+    // customer (balance + total spent accumulate) instead of duplicating.
+    if (_saveCustomer && customer.isNotEmpty) {
+      await store.saveCustomer(
+        name: customer,
+        phone: phone,
+        address: _address.text.trim(),
+        balanceDelta: _balance,
+        spentDelta: _total,
+        payment: _payment,
+      );
     }
 
     final savedOrderId = orderId;
@@ -486,7 +523,8 @@ class _SellScreenState extends State<SellScreen> {
                 title: Text(item['name'] as String),
                 subtitle: Text(
                   '${item['kind']} · ${rs(price)} × $qty'
-                  '${item['kind'] == 'online' || item['kind'] == 'recharge' ? '  (turnover ${rs(price * qty)}, profit = commission ${rs(commissionFor(price * qty, (item['ratePer1000'] as num?)?.toDouble() ?? 10))})' : ''}',
+                  '${item['kind'] == 'online' || item['kind'] == 'recharge' ? '  (turnover ${rs(price * qty)}, profit = commission ${rs(commissionFor(price * qty, (item['ratePer1000'] as num?)?.toDouble() ?? 10))})' : ''}'
+                  '${(item['note'] as String?)?.isNotEmpty == true ? '\n${item['note']}' : ''}',
                 ),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -512,11 +550,57 @@ class _SellScreenState extends State<SellScreen> {
           Padding(
             padding: const EdgeInsets.all(12),
             child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 TextField(
                   controller: _customer,
-                  decoration: Ui.dec('Customer name'),
+                  decoration: Ui.dec(
+                    'Customer name',
+                    hint: 'Type 2+ letters — saved customers appear below',
+                  ),
+                  onChanged: (_) => setState(() => _customerInfo = null),
                 ),
+                // Autocomplete: name (from 2 letters) or phone. Tapping a
+                // suggestion auto-fills phone, address, last payment
+                // method, and shows balance due / total spent / last visit.
+                if (_customer.text.trim().length >= 2)
+                  ...store
+                      .findCustomers(_customer.text)
+                      .take(5)
+                      .map(
+                        (c) => Card(
+                          margin: const EdgeInsets.only(top: 4),
+                          child: ListTile(
+                            leading: const Icon(Icons.person),
+                            title: Text(c['name'] as String? ?? ''),
+                            subtitle: Text(
+                              '${c['phone'] as String? ?? ''} · Due ${rs((c['balance'] as num?)?.toDouble() ?? 0)}',
+                            ),
+                            onTap: () => setState(() {
+                              _customer.text = c['name'] as String? ?? '';
+                              _phone.text = c['phone'] as String? ?? '';
+                              _address.text = c['address'] as String? ?? '';
+                              final lastPay = c['lastPayment'] as String? ?? '';
+                              if (lastPay.isNotEmpty) _payment = lastPay;
+                              _customerInfo =
+                                  'Balance due ${rs((c['balance'] as num?)?.toDouble() ?? 0)}'
+                                  ' · Total spent ${rs((c['totalSpent'] as num?)?.toDouble() ?? 0)}'
+                                  ' · Last visit ${c['lastVisit'] as String? ?? '—'}';
+                            }),
+                          ),
+                        ),
+                      ),
+                if (_customerInfo != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      _customerInfo!,
+                      style: const TextStyle(
+                        color: ShopTheme.muted,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
                 const SizedBox(height: 8),
                 TextField(
                   controller: _phone,
@@ -524,6 +608,20 @@ class _SellScreenState extends State<SellScreen> {
                   decoration: Ui.dec('Customer phone (03xx…)'),
                 ),
                 const SizedBox(height: 8),
+                TextField(
+                  controller: _address,
+                  decoration: Ui.dec('Customer address'),
+                ),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: const Text('Save this customer permanently'),
+                  subtitle: const Text(
+                    'Untick for a one-time walk-in customer.',
+                  ),
+                  value: _saveCustomer,
+                  onChanged: (v) => setState(() => _saveCustomer = v ?? true),
+                ),
                 DropdownButtonFormField<String>(
                   initialValue: _payment,
                   decoration: Ui.dec('Payment method'),

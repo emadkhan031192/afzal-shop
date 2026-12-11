@@ -251,4 +251,65 @@ void main() {
       expect(pdf!.lengthInBytes, greaterThan(1000));
     });
   });
+
+  group('v16.1 small-label + barcode fixes', () {
+    test('small label cell width is A4 width / 5 columns', () {
+      // A4 = 595.28 pt wide, 18 pt margin each side → (595.28-36)/5.
+      expect(qrLabelCellWidth(QrLabelLayout.small), closeTo(111.86, 0.01));
+      expect(qrLabelCellWidth(QrLabelLayout.medium), closeTo(186.43, 0.01));
+      expect(qrLabelCellWidth(QrLabelLayout.large), closeTo(186.43, 0.01));
+    });
+
+    test('small labels allow 3 name lines, medium/large 2', () {
+      expect(qrLabelNameMaxLines(QrLabelLayout.small), 3);
+      expect(qrLabelNameMaxLines(QrLabelLayout.medium), 2);
+      expect(qrLabelNameMaxLines(QrLabelLayout.large), 2);
+    });
+
+    test('small layout with a long name + barcode builds a PDF', () async {
+      final pdf = await buildQrLabelsPdf(
+        items: const [
+          QrLabelItem(
+            name: 'Micro USB Cable Fast Charging Data Cable 1 Meter Long',
+            code: 'AES-1001',
+            sellPrice: 250,
+            copies: 3,
+            codeKind: LabelCodeKind.both,
+          ),
+        ],
+        layout: QrLabelLayout.small,
+      );
+      expect(pdf, isNotNull);
+      expect(pdf!.lengthInBytes, greaterThan(1000));
+    });
+
+    test('barcode-only small labels build a PDF', () async {
+      final pdf = await buildQrLabelsPdf(
+        items: const [
+          QrLabelItem(
+            name: 'USB Cable',
+            code: 'AES-1001',
+            sellPrice: 250,
+            copies: 2,
+            codeKind: LabelCodeKind.barcode,
+          ),
+        ],
+        layout: QrLabelLayout.small,
+      );
+      expect(pdf, isNotNull);
+      expect(pdf!.lengthInBytes, greaterThan(1000));
+    });
+
+    test('manual copies multiply the page count', () {
+      // 1 manual label x 45 copies at 40/page = 2 pages.
+      const manual = QrLabelItem(
+        name: 'Manual Label',
+        code: 'AES-1001',
+        sellPrice: 100,
+        copies: 45,
+      );
+      expect(qrPagesNeeded([manual], QrLabelLayout.small), 2);
+      expect(totalLabelCopies([manual]), 45);
+    });
+  });
 }
