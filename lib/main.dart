@@ -1,14 +1,19 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'core/crash_log.dart';
 import 'core/firebase_ready.dart';
 import 'core/logic.dart';
+import 'core/money.dart';
 import 'core/theme.dart';
 import 'data/store.dart';
+import 'screens/money.dart';
 import 'screens/more.dart';
+import 'widgets/store_scope.dart';
 import 'screens/orders.dart';
 import 'screens/sell.dart';
 import 'screens/services.dart';
@@ -26,7 +31,14 @@ Future<void> main() async {
   );
   FlutterError.onError = (details) {
     FlutterError.dumpErrorToConsole(details);
+    CrashLog.record(details.exception, details.stack);
     if (kDebugMode) debugPrintStack(stackTrace: details.stack);
+  };
+  // Uncaught async errors (e.g. a failed background sync) are recorded
+  // for Settings → Diagnostics instead of silently vanishing.
+  ui.PlatformDispatcher.instance.onError = (error, stack) {
+    CrashLog.record(error, stack);
+    return true;
   };
   // LAZY Firebase (Phase 3): runApp FIRST, then attempt Firebase in the
   // background. Startup must not depend on Firebase at all — awaiting the
@@ -642,6 +654,14 @@ class HomeScreen extends StatelessWidget {
     final days = store.last7DaysRevenue();
     final maxDay = days.fold<double>(1, (m, e) => e.amount > m ? e.amount : m);
     final shortcuts = [
+      ('New Sale (Invoice)', Icons.receipt_long, () => const InvoicePage()),
+      ('Invoices', Icons.receipt, () => const InvoicesPage()),
+      ('Load', Icons.phone_android, () => const LoadPage()),
+      (
+        'Online Accounts',
+        Icons.account_balance,
+        () => const OnlineAccountsPage(),
+      ),
       ('Customers & Khata', Icons.people, () => const CustomersPage()),
       ('Cash Register', Icons.point_of_sale, () => const CashPage()),
       ('Expenses', Icons.money_off, () => const ExpensesPage()),
@@ -670,6 +690,8 @@ class HomeScreen extends StatelessWidget {
             ],
           ),
         ),
+        // Phase 4 — Money boxes. Tap a box for the breakdown.
+        _MoneyBoxes(store: store),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
@@ -810,4 +832,149 @@ class HomeScreen extends StatelessWidget {
       ),
     ),
   );
+}
+
+/// Phase 4 — Dashboard money boxes: Cash in Shop + Load Balance (total) +
+/// Online Accounts total = Total Money, plus Today's Profit (earned −
+/// expenses). Tap a box for the breakdown (per online account, per load
+/// company). Opening balances default to 0 and are set in Settings.
+class _MoneyBoxes extends StatelessWidget {
+  const _MoneyBoxes({required this.store});
+  final ShopStore store;
+
+  Future<void> _breakdown(BuildContext context, String title, String body) =>
+      showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(title),
+          content: Text(body),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      );
+
+  Widget _box(String label, String value, VoidCallback onTap) => Expanded(
+    child: InkWell(
+      onTap: onTap,
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(label, style: const TextStyle(color: ShopTheme.muted)),
+              const SizedBox(height: 4),
+              Text(
+                value,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final cash = store.cashBalance;
+    final load = store.loadTotal();
+    final online = store.onlineTotal();
+    final total = store.totalMoneyNow();
+    final profit = store.todayProfit();
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Money — tap a box for the breakdown',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              _box(
+                'Cash in Shop',
+                rs(cash),
+                () => _breakdown(
+                  context,
+                  'Cash in Shop',
+                  'Cash in shop: ${rs(cash)}\n'
+                      'Opening today: ${rs(store.cashOpening)}\n'
+                      'Earned today: ${rs(store.todayEarned())}\n'
+                      'Expenses today: ${rs(store.todayExpenses())}',
+                ),
+              ),
+              _box(
+                'Load Balance',
+                rs(load),
+                () => _breakdown(
+                  context,
+                  'Load Balance — per company',
+                  [
+                    for (final c in kLoadCompanies)
+                      '$c: ${rs(store.loadBalance(c))}',
+                    'Total: ${rs(load)}',
+                  ].join('\n'),
+                ),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              _box(
+                'Online Accounts',
+                rs(online),
+                () => _breakdown(
+                  context,
+                  'Online Accounts — per account',
+                  [
+                    for (final a in store.col('onlineAccounts'))
+                      '${a['name']}: ${rs((a['balance'] as num?)?.toDouble() ?? 0)}',
+                    'Total: ${rs(online)}',
+                  ].join('\n'),
+                ),
+              ),
+              _box(
+                'Total Money',
+                rs(total),
+                () => _breakdown(
+                  context,
+                  'Total Money',
+                  'Cash ${rs(cash)} + Load ${rs(load)} + Online ${rs(online)}'
+                      ' = ${rs(total)}',
+                ),
+              ),
+            ],
+          ),
+          Card(
+            color: profit >= 0
+                ? ShopTheme.green.withValues(alpha: .12)
+                : ShopTheme.orange.withValues(alpha: .12),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text("Today's Profit (earned − expenses)"),
+                  Text(
+                    rs(profit),
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }

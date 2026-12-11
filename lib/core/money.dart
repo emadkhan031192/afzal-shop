@@ -1,0 +1,353 @@
+/// Phase 4 — Money Plan: pure business logic for Afzal E Services Shop.
+///
+/// Everything here is a pure function (no Firebase, no Flutter widgets) so
+/// it can be unit-tested in `test/money_test.dart`.
+///
+/// THE LOAD FORMULA (same for every company — never per-company special
+/// cases):
+/// * Buy Load: Bonus = Worth Received − Invested.
+///   Example: invest Rs 5,000, receive worth Rs 5,120 → Bonus Rs 120.
+/// * Sell Load (ONE end-of-day entry): Given = Deducted + Commission and
+///   Cash Received = Given.
+///   Example (10 × Zong 250 pack): Given 2,500, Deducted 2,300,
+///   Commission 200, Cash Received 2,500.
+///   Effects: load balance −Deducted (NOT −Given), Cash +Cash Received,
+///   Profit +Commission. A mismatch is NEVER saved silently — validation
+///   returns an error string and the caller must show it and refuse to save.
+/// * Normal load: Given = Deducted, Commission 0.
+///
+/// ONLINE ACCOUNTS (Easypaisa / JazzCash / UBL / Bank of Khyber + any
+/// account the user adds in Settings):
+/// * Send: linked account −Amount, Cash +Amount+Fee, Profit +Fee.
+/// * Withdraw: linked account +Amount, Cash −(Amount+Fee), Profit +Fee.
+/// * Deposit / Cash In: linked account +Amount, Cash −Amount, no fee.
+/// * ONLY the linked account ever moves. Fee default Rs 10 / Rs 1,000
+///   send, Rs 20 / Rs 1,000 withdraw (same for UBL / Bank of Khyber),
+///   editable in Settings.
+///
+/// CASH CLOSE (never double-counts Buy Load — it already moved
+/// Cash −Invested and Load +Worth when it was bought):
+/// * Total Money = Cash in Shop + Load Balance (all companies) +
+///   Online Accounts total.
+/// * Profit today = Total Earned today − Expenses today.
+/// * Closing Cash = the live cash balance; the close snapshots it and
+///   carries it as tomorrow's opening.
+library;
+
+/// Load companies (Buy Load / Sell Load).
+const kLoadCompanies = ['Jazz', 'Telenor', 'Zong', 'Ufone'];
+
+/// Default online accounts. The user can add more in Settings; UBL and
+/// Bank of Khyber sit beside Easypaisa and JazzCash from the start.
+const kDefaultOnlineAccounts = [
+  'Easypaisa',
+  'JazzCash',
+  'UBL',
+  'Bank of Khyber',
+];
+
+/// Payment pockets offered on invoices and expenses. 'Udhar' means the
+/// customer takes it on khata (Balance Due up, no pocket moves).
+const kMoneyPockets = [
+  'Cash',
+  'Easypaisa',
+  'JazzCash',
+  'UBL',
+  'Bank of Khyber',
+  'Udhar',
+];
+
+/// True when [name] is an online account pocket (not Cash / Udhar).
+bool isOnlinePocket(String name) => kDefaultOnlineAccounts.contains(name);
+
+/// Rounds money to 2 decimals (avoids 0.1 + 0.2 style drift in totals).
+double roundMoney(double v) => double.parse(v.toStringAsFixed(2));
+
+// ---------------------------------------------------------------------------
+// Load — Buy
+// ---------------------------------------------------------------------------
+
+/// Result of a Buy Load: bonus and the worth received per Rs 1,000 invested.
+class BuyLoadResult {
+  final double bonus;
+  final double ratePer1000;
+  const BuyLoadResult({required this.bonus, required this.ratePer1000});
+}
+
+/// Buy Load maths. Invested Rs 5,000, worth Rs 5,120 → bonus Rs 120,
+/// rate 1,024 per 1,000 invested.
+BuyLoadResult buyLoadMath({required double invested, required double worth}) {
+  final bonus = roundMoney(worth - invested);
+  final rate = invested > 0 ? roundMoney(worth / invested * 1000) : 0.0;
+  return BuyLoadResult(bonus: bonus, ratePer1000: rate);
+}
+
+// ---------------------------------------------------------------------------
+// Load — Sell (end of day, one entry)
+// ---------------------------------------------------------------------------
+
+/// Validates one end-of-day Sell Load entry.
+///
+/// Returns null when the entry is consistent, otherwise a plain-language
+/// error. The caller MUST show the error and refuse to save — a mismatched
+/// entry is never saved silently.
+///
+/// Rules (same for all companies):
+/// * Given − Deducted must equal Commission.
+/// * Cash Received must equal Given.
+/// * Nothing may be negative.
+String? validateSellLoad({
+  required double given,
+  required double deducted,
+  required double commission,
+  required double cashReceived,
+}) {
+  if (given < 0 || deducted < 0 || commission < 0 || cashReceived < 0) {
+    return 'Amounts cannot be negative — check the numbers and try again.';
+  }
+  if ((given - deducted - commission).abs() > 0.01) {
+    return 'Does not add up: Given (${given.toStringAsFixed(0)}) − '
+        'Deducted (${deducted.toStringAsFixed(0)}) = '
+        '${(given - deducted).toStringAsFixed(0)}, but Commission is '
+        '${commission.toStringAsFixed(0)}. Fix one of the three numbers — '
+        'Given must equal Deducted + Commission. Nothing was saved.';
+  }
+  if ((cashReceived - given).abs() > 0.01) {
+    return 'Cash Received (${cashReceived.toStringAsFixed(0)}) must equal '
+        'Load Given (${given.toStringAsFixed(0)}). Nothing was saved.';
+  }
+  return null;
+}
+
+/// Effects of a validated Sell Load entry.
+/// Load goes down by [deducted] (NOT by [given]), cash goes up by the cash
+/// received, profit goes up by the commission.
+({double loadDelta, double cashDelta, double profitDelta}) sellLoadEffects({
+  required double deducted,
+  required double cashReceived,
+  required double commission,
+}) => (loadDelta: -deducted, cashDelta: cashReceived, profitDelta: commission);
+
+// ---------------------------------------------------------------------------
+// Online accounts — fees and effects
+// ---------------------------------------------------------------------------
+
+/// Fee on an online Send / Withdraw: Rs [ratePer1000] per Rs 1,000.
+/// Defaults: send 10, withdraw 20 (same for UBL / Bank of Khyber).
+double onlineFeeFor(double amount, double ratePer1000) {
+  if (amount <= 0 || ratePer1000 <= 0) return 0;
+  return roundMoney(amount / 1000 * ratePer1000);
+}
+
+/// Effects of one online transaction. ONLY the linked account moves.
+///
+/// * Send: account −amount, cash +(amount + fee), profit +fee.
+///   (The shop sends from its account; the customer hands over the amount
+///   plus the fee in cash.)
+/// * Withdraw: account +amount, cash −(amount + fee), profit +fee.
+///   (Money lands in the shop account; the shop hands the customer cash.)
+/// * Deposit / Cash In: account +amount, cash −amount, no fee, no profit.
+({double accountDelta, double cashDelta, double profitDelta}) onlineTxnEffects({
+  required String kind, // 'send' | 'withdraw' | 'deposit'
+  required double amount,
+  required double fee,
+}) {
+  switch (kind) {
+    case 'send':
+      return (accountDelta: -amount, cashDelta: amount + fee, profitDelta: fee);
+    case 'withdraw':
+      return (
+        accountDelta: amount,
+        cashDelta: -(amount + fee),
+        profitDelta: fee,
+      );
+    case 'deposit':
+      return (accountDelta: amount, cashDelta: -amount, profitDelta: 0);
+    default:
+      return (accountDelta: 0, cashDelta: 0, profitDelta: 0);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Invoices
+// ---------------------------------------------------------------------------
+
+/// Invoice number: INV-2026-12-11-001 (sequence restarts each day).
+String invoiceNumber(String dateKey, int seqOfDay) =>
+    'INV-$dateKey-${seqOfDay.toString().padLeft(3, '0')}';
+
+/// Next invoice sequence for a day, from the invoice numbers already used
+/// that day (max + 1, starting at 1).
+int nextInvoiceSeq(Iterable<String> todaysNumbers, String dateKey) {
+  var max = 0;
+  for (final n in todaysNumbers) {
+    final m = RegExp('^INV-$dateKey-(\\d+)\$').firstMatch(n);
+    if (m != null) {
+      final v = int.tryParse(m.group(1)!);
+      if (v != null && v > max) max = v;
+    }
+  }
+  return max + 1;
+}
+
+/// One mixed-invoice line: stock / printing / service. Load and Online are
+/// NEVER invoice lines — they have their own screens.
+class InvoiceLine {
+  final String kind; // 'product' | 'printing' | 'service'
+  final String name;
+  final double price;
+  final int qty;
+  final String? productId; // stock line only
+  const InvoiceLine({
+    required this.kind,
+    required this.name,
+    required this.price,
+    this.qty = 1,
+    this.productId,
+  });
+
+  double get total => roundMoney(price * qty);
+}
+
+/// Invoice totals: subtotal = total (no tax in this shop), Balance Due =
+/// Total − Paid now. Paid more than the total is refused by the caller.
+({double subtotal, double total, double due}) invoiceTotals(
+  Iterable<InvoiceLine> lines,
+  double paidNow,
+) {
+  final total = roundMoney(lines.fold(0.0, (a, l) => a + l.total));
+  final due = roundMoney((total - paidNow).clamp(0, double.infinity));
+  return (subtotal: total, total: total, due: due);
+}
+
+// ---------------------------------------------------------------------------
+// Printing — small (quick) vs linked jobs
+// ---------------------------------------------------------------------------
+
+/// Splits printing rows into Quick (small / unknown customer) vs Linked
+/// totals for a day. A row counts as linked when it has a customer name.
+({double smallTotal, double linkedTotal, int smallCount, int linkedCount})
+printingDaySplit(Iterable<Map<String, dynamic>> rows) {
+  var smallTotal = 0.0;
+  var linkedTotal = 0.0;
+  var smallCount = 0;
+  var linkedCount = 0;
+  for (final r in rows) {
+    final amt = (r['amount'] as num?)?.toDouble() ?? 0;
+    final linked = ((r['customer'] as String?) ?? '').trim().isNotEmpty;
+    if (linked) {
+      linkedTotal += amt;
+      linkedCount++;
+    } else {
+      smallTotal += amt;
+      smallCount++;
+    }
+  }
+  return (
+    smallTotal: roundMoney(smallTotal),
+    linkedTotal: roundMoney(linkedTotal),
+    smallCount: smallCount,
+    linkedCount: linkedCount,
+  );
+}
+
+/// WhatsApp message sent when a linked print job is Done.
+String printReadyMessage({required double amount}) =>
+    'Assalam o Alaikum, your print is ready. '
+    'Afzal E Services, Rs ${amount.toStringAsFixed(0)}';
+
+// ---------------------------------------------------------------------------
+// Dashboard money boxes + Cash Close
+// ---------------------------------------------------------------------------
+
+/// Total Money = Cash in Shop + Load Balance (all companies) + Online
+/// Accounts total.
+double totalMoney({
+  required double cash,
+  required double loadTotal,
+  required double onlineTotal,
+}) => roundMoney(cash + loadTotal + onlineTotal);
+
+/// Today's Profit = Total Earned today − Expenses today.
+/// [earnedToday] is the sum of today's sales 'profit' (product margin,
+/// full service/printing fee, load commission, online fee).
+double profitToday({
+  required double earnedToday,
+  required double expensesToday,
+}) => roundMoney(earnedToday - expensesToday);
+
+/// Cash Close snapshot. [closingCash] is the live cash balance (already
+/// reflects Buy Load, sales, expenses — Buy Load is NOT subtracted again).
+/// [total] = Cash + Load + Online. Profit = earned − expenses.
+class CashClose {
+  final double cashStarted;
+  final double closingCash;
+  final double loadTotal;
+  final double onlineTotal;
+  final double total;
+  final double earnedToday;
+  final double expensesToday;
+  final double profit;
+  const CashClose({
+    required this.cashStarted,
+    required this.closingCash,
+    required this.loadTotal,
+    required this.onlineTotal,
+    required this.total,
+    required this.earnedToday,
+    required this.expensesToday,
+    required this.profit,
+  });
+}
+
+CashClose cashClose({
+  required double cashStarted,
+  required double closingCash,
+  required double loadTotal,
+  required double onlineTotal,
+  required double earnedToday,
+  required double expensesToday,
+}) {
+  final total = totalMoney(
+    cash: closingCash,
+    loadTotal: loadTotal,
+    onlineTotal: onlineTotal,
+  );
+  return CashClose(
+    cashStarted: cashStarted,
+    closingCash: closingCash,
+    loadTotal: loadTotal,
+    onlineTotal: onlineTotal,
+    total: total,
+    earnedToday: earnedToday,
+    expensesToday: expensesToday,
+    profit: profitToday(earnedToday: earnedToday, expensesToday: expensesToday),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Reports — best / slowest category
+// ---------------------------------------------------------------------------
+
+/// Best (highest earned) and slowest (lowest earned, among categories with
+/// any earning) category. Returns ('—', '—') when there is nothing.
+({String best, String slowest}) bestSlowestCategory(
+  Map<String, double> earnedByCategory,
+) {
+  final nonEmpty = earnedByCategory.entries.where((e) => e.value > 0).toList();
+  if (nonEmpty.isEmpty) return (best: '—', slowest: '—');
+  nonEmpty.sort((a, b) => b.value.compareTo(a.value));
+  return (best: nonEmpty.first.key, slowest: nonEmpty.last.key);
+}
+
+/// Fallback rate for the other print types (Photocopy / Photo / Scanning /
+/// ID Card …): the stored per-type rate when set (> 0), otherwise the B&W
+/// tier-1 rate. No fixed rate is invented for these types.
+double otherPrintRate({
+  required String type,
+  required Map<String, dynamic> storedRates,
+  required double bwTier1,
+}) {
+  final stored = (storedRates[type] as num?)?.toDouble() ?? 0;
+  return stored > 0 ? stored : bwTier1;
+}

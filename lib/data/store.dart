@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../core/customers.dart';
 import '../core/firebase_ready.dart';
 import '../core/logic.dart';
+import '../core/money.dart';
 import '../core/printing_rates.dart';
 import '../core/theme.dart';
 
@@ -25,6 +26,10 @@ const kCollections = [
   'rechargePkgs',
   'etxns',
   'printing',
+  // Phase 4 — Money Plan.
+  'loadTxns',
+  'onlineAccounts',
+  'invoices',
 ];
 
 const kSeedServices = [
@@ -130,6 +135,26 @@ class ShopStore extends ChangeNotifier {
   PrintRateCard printRateCard = const PrintRateCard();
   String thankYouTemplate = 'classic';
 
+  /// Phase 4 — Money Plan settings + live balances. All opening balances
+  /// default to 0 — never invented. Persisted in the profile doc under
+  /// 'money' so it syncs like the rest of the profile.
+  /// Shape: {
+  ///   'cashBalance': 0.0, 'cashOpening': 0.0,
+  ///   'loadBalances': {company: balance},
+  ///   'onlineRates': {'send': 10.0, 'withdraw': 20.0},
+  ///   'commissionPacks': [{'company':'Zong','pack':250,'deduct':230}, ...],
+  /// }
+  /// Online account balances live in the 'onlineAccounts' collection
+  /// (one row per account: name / opening / balance), NOT here, so each
+  /// account has its own history.
+  Map<String, dynamic> money = {
+    'cashBalance': 0.0,
+    'cashOpening': 0.0,
+    'loadBalances': <String, dynamic>{},
+    'onlineRates': {'send': 10.0, 'withdraw': 20.0},
+    'commissionPacks': <Map<String, dynamic>>[],
+  };
+
   List<Map<String, dynamic>> col(String name) => _cols[name] ?? [];
 
   FirebaseFirestore get _db => FirebaseFirestore.instance;
@@ -140,8 +165,15 @@ class ShopStore extends ChangeNotifier {
   DocumentReference<Map<String, dynamic>> _profileRef() =>
       _db.collection('users').doc(uid).collection('shopProfile').doc('main');
 
+  static int _idSeq = 0;
+
+  /// Unique id. A per-process counter suffix is essential: several rows
+  /// are often created in the same millisecond (e.g. the four default
+  /// online accounts seeded at startup), and a bare timestamp id would
+  /// collide — `update()` matches the FIRST row with an id, so a later
+  /// row's balance update would silently land on the wrong row.
   static String newId(String prefix) =>
-      '$prefix-${DateTime.now().millisecondsSinceEpoch}';
+      '$prefix-${DateTime.now().millisecondsSinceEpoch}-${_idSeq++}';
 
   Future<void> init() async {
     loading = true;
@@ -167,6 +199,21 @@ class ShopStore extends ChangeNotifier {
       }
       if (services.isEmpty && col('stock').isEmpty) {
         await _seedFirestore();
+      }
+    }
+    // Phase 4: the four online accounts always exist (opening 0). Adding
+    // them here — after load, before the UI shows — keeps old installs
+    // (which predate onlineAccounts) working without a migration screen.
+    for (final name in kDefaultOnlineAccounts) {
+      final exists = col('onlineAccounts')
+          .any((a) => (a['name'] as String?) == name);
+      if (!exists) {
+        await add('onlineAccounts', {
+          'name': name,
+          'opening': 0.0,
+          'balance': 0.0,
+          'date': Ui.todayKey(),
+        });
       }
     }
     loading = false;
@@ -200,6 +247,15 @@ class ShopStore extends ChangeNotifier {
           Map<String, dynamic>.from(d['printRateCard'] as Map),
         );
       }
+      if (d['money'] is Map) {
+        money = Map<String, dynamic>.from(d['money'] as Map);
+        money['loadBalances'] = Map<String, dynamic>.from(
+          (money['loadBalances'] as Map?) ?? <String, dynamic>{},
+        );
+        money['onlineRates'] = Map<String, dynamic>.from(
+          (money['onlineRates'] as Map?) ?? {'send': 10.0, 'withdraw': 20.0},
+        );
+      }
       if (d['thankYouTemplate'] is String) {
         thankYouTemplate = d['thankYouTemplate'] as String;
       }
@@ -214,6 +270,7 @@ class ShopStore extends ChangeNotifier {
       'etRates': etRates,
       'printRates': printRates,
       'printRateCard': printRateCard.toMap(),
+      'money': money,
       'thankYouTemplate': thankYouTemplate,
     }, SetOptions(merge: true));
   }
@@ -518,6 +575,720 @@ class ShopStore extends ChangeNotifier {
     return list.take(5).toList();
   }
 
+  // ---------- Phase 4 — Money Plan ----------
+
+  double get cashBalance => (money['cashBalance'] as num?)?.toDouble() ?? 0;
+  double get cashOpening => (money['cashOpening'] as num?)?.toDouble() ?? 0;
+
+  Map<String, dynamic> get _loadBalances => Map<String, dynamic>.from(
+    (money['loadBalances'] as Map?) ?? <String, dynamic>{},
+  );
+
+  double loadBalance(String company) =>
+      (_loadBalances[company] as num?)?.toDouble() ?? 0;
+
+  double loadTotal() => kLoadCompanies.fold(0.0, (a, c) => a + loadBalance(c));
+
+  double onlineBalance(String name) {
+    final row = col('onlineAccounts')
+        .where((a) => (a['name'] as String?) == name)
+        .firstOrNull;
+    return (row?['balance'] as num?)?.toDouble() ?? 0;
+  }
+
+  double onlineTotal() =>
+      col('onlineAccounts')
+          .fold(0.0, (a, e) => a + ((e['balance'] as num?)?.toDouble() ?? 0));
+
+  double totalMoneyNow() => totalMoney(
+    cash: cashBalance,
+    loadTotal: loadTotal(),
+    onlineTotal: onlineTotal(),
+  );
+
+  /// Today's earned = sum of today's sales 'profit' (product margin, full
+  /// service/printing fee, load commission, online fee). Buy Load is NOT
+  /// earned — it only converts cash into load balance.
+  double todayEarned() => _sum(salesOn(Ui.todayKey()), 'profit');
+
+  double todayExpenses() =>
+      _sum(col('expenses').where((e) => e['date'] == Ui.todayKey()), 'amount');
+
+  double todayProfit() =>
+      profitToday(earnedToday: todayEarned(), expensesToday: todayExpenses());
+
+  Future<void> _setCash(double value) async {
+    money['cashBalance'] = roundMoney(value);
+    await _saveProfileDoc();
+    notifyListeners();
+  }
+
+  Future<void> _setLoad(String company, double value) async {
+    final balances = _loadBalances;
+    balances[company] = roundMoney(value);
+    money['loadBalances'] = balances;
+    await _saveProfileDoc();
+    notifyListeners();
+  }
+
+  Future<void> _setAccountBalance(String name, double value) async {
+    final row = col('onlineAccounts')
+        .where((a) => (a['name'] as String?) == name)
+        .firstOrNull;
+    if (row == null) {
+      await add('onlineAccounts', {
+        'name': name,
+        'opening': 0.0,
+        'balance': roundMoney(value),
+        'date': Ui.todayKey(),
+      });
+    } else {
+      await update('onlineAccounts', row['id'] as String, {
+        'balance': roundMoney(value),
+      });
+    }
+  }
+
+  /// Buy Load: Cash −Invested, load[company] +Worth. Returns the bonus.
+  /// Throws [ArgumentError] on non-positive invested / negative worth.
+  Future<double> buyLoad({
+    required String company,
+    required double invested,
+    required double worth,
+  }) async {
+    if (invested <= 0) throw ArgumentError('Invested amount must be > 0.');
+    if (worth < 0) throw ArgumentError('Worth received cannot be negative.');
+    final result = buyLoadMath(invested: invested, worth: worth);
+    await _setCash(cashBalance - invested);
+    await _setLoad(company, loadBalance(company) + worth);
+    await add('loadTxns', {
+      'kind': 'buy',
+      'company': company,
+      'invested': invested,
+      'worth': worth,
+      'bonus': result.bonus,
+      'date': Ui.todayKey(),
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    });
+    return result.bonus;
+  }
+
+  /// End-of-day Sell Load (ONE entry for the whole day).
+  ///
+  /// Returns null on success, or the validation error string when the
+  /// numbers do not add up — in that case NOTHING is saved (no balance
+  /// moves, no record). [deductedByCompany] splits the deducted amount
+  /// across companies; it must add up to [deducted].
+  Future<String?> sellLoadDay({
+    required double given,
+    required double deducted,
+    required double commission,
+    required double cashReceived,
+    required Map<String, double> deductedByCompany,
+    String customer = '',
+    String phone = '',
+  }) async {
+    final error = validateSellLoad(
+      given: given,
+      deducted: deducted,
+      commission: commission,
+      cashReceived: cashReceived,
+    );
+    if (error != null) return error;
+    final splitTotal = deductedByCompany.values.fold(0.0, (a, v) => a + v);
+    if ((splitTotal - deducted).abs() > 0.01) {
+      return 'Per-company deducted (${splitTotal.toStringAsFixed(0)}) does '
+          'not add up to total Deducted (${deducted.toStringAsFixed(0)}). '
+          'Nothing was saved.';
+    }
+    final effects = sellLoadEffects(
+      deducted: deducted,
+      cashReceived: cashReceived,
+      commission: commission,
+    );
+    for (final entry in deductedByCompany.entries) {
+      if (entry.value > 0) {
+        await _setLoad(entry.key, loadBalance(entry.key) + (-entry.value));
+      }
+    }
+    await _setCash(cashBalance + effects.cashDelta);
+    await add('loadTxns', {
+      'kind': 'sell',
+      'company': deductedByCompany.keys.join(', '),
+      'given': given,
+      'deducted': deducted,
+      'commission': commission,
+      'cashReceived': cashReceived,
+      'customer': customer,
+      'phone': phone,
+      'date': Ui.todayKey(),
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    });
+    // Sale row so Reports / Dashboard see it: turnover = given (cash
+    // collected), profit = commission only.
+    await createSale({
+      'type': 'load',
+      'desc': 'Load sold (end of day)',
+      'customer': customer,
+      'phone': phone,
+      'amount': given,
+      'profit': commission,
+      'payment': 'Cash',
+      'date': Ui.todayKey(),
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    });
+    return null;
+  }
+
+  /// End-of-day Load Summary for [date]: purchased / given / deducted /
+  /// remaining / bonus / commission / cash collected.
+  Map<String, double> loadDaySummary(String date) {
+    final txns = col('loadTxns').where((t) => t['date'] == date);
+    double sum(String kind, String key) => txns
+        .where((t) => t['kind'] == kind)
+        .fold(0.0, (a, e) => a + ((e[key] as num?)?.toDouble() ?? 0));
+    return {
+      'purchased': sum('buy', 'invested'),
+      'worthReceived': sum('buy', 'worth'),
+      'bonus': sum('buy', 'bonus'),
+      'given': sum('sell', 'given'),
+      'deducted': sum('sell', 'deducted'),
+      'commission': sum('sell', 'commission'),
+      'cashCollected': sum('sell', 'cashReceived'),
+      'remaining': loadTotal(),
+    };
+  }
+
+  /// Online Send / Withdraw / Deposit. ONLY the linked account moves.
+  /// Returns the fee charged (0 for deposits).
+  Future<double> recordOnlineTxn({
+    required String account,
+    required String kind, // 'send' | 'withdraw' | 'deposit'
+    required double amount,
+    String customer = '',
+    String phone = '',
+  }) async {
+    if (amount <= 0) throw ArgumentError('Amount must be > 0.');
+    final rates = Map<String, dynamic>.from(
+      (money['onlineRates'] as Map?) ?? {'send': 10.0, 'withdraw': 20.0},
+    );
+    final rate = kind == 'withdraw'
+        ? (rates['withdraw'] as num?)?.toDouble() ?? 20
+        : (rates['send'] as num?)?.toDouble() ?? 10;
+    final fee = kind == 'deposit' ? 0.0 : onlineFeeFor(amount, rate);
+    final effects = onlineTxnEffects(kind: kind, amount: amount, fee: fee);
+    await _setAccountBalance(
+      account,
+      onlineBalance(account) + effects.accountDelta,
+    );
+    await _setCash(cashBalance + effects.cashDelta);
+    await add('etxns', {
+      'provider': account,
+      'type': kind,
+      'amount': amount,
+      'commission': fee,
+      'customer': customer,
+      'phone': phone,
+      'date': Ui.todayKey(),
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    });
+    if (kind != 'deposit') {
+      // Turnover = full amount, profit = fee only (same rule as v15).
+      await createSale({
+        'type': 'online',
+        'desc': '$account ${kind == 'send' ? 'Send' : 'Withdraw'}',
+        'customer': customer,
+        'phone': phone,
+        'amount': amount,
+        'profit': fee,
+        'payment': account,
+        'date': Ui.todayKey(),
+        'ts': DateTime.now().millisecondsSinceEpoch,
+      });
+    }
+    return fee;
+  }
+
+  /// Adds an online account in Settings (opening balance 0 by default).
+  Future<void> addOnlineAccount(String name, {double opening = 0}) async {
+    final clean = name.trim();
+    if (clean.isEmpty) return;
+    if (col('onlineAccounts').any((a) => (a['name'] as String?) == clean)) {
+      return;
+    }
+    await add('onlineAccounts', {
+      'name': clean,
+      'opening': opening,
+      'balance': opening,
+      'date': Ui.todayKey(),
+    });
+  }
+
+  /// Expense from a pocket: Cash (cash balance) or an online account.
+  /// That pocket goes down by the amount; Total Money goes down too.
+  Future<void> addExpensePocket({
+    required String desc,
+    required double amount,
+    required String pocket,
+    String category = 'General',
+  }) async {
+    if (amount <= 0) throw ArgumentError('Amount must be > 0.');
+    if (pocket == 'Cash') {
+      await _setCash(cashBalance - amount);
+    } else if (isOnlinePocket(pocket) ||
+        col('onlineAccounts').any((a) => (a['name'] as String?) == pocket)) {
+      await _setAccountBalance(pocket, onlineBalance(pocket) - amount);
+    }
+    await add('expenses', {
+      'desc': desc,
+      'category': category,
+      'amount': amount,
+      'pocket': pocket,
+      'date': Ui.todayKey(),
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    });
+  }
+
+  // ---------- Phase 4 — Printing: quick vs linked ----------
+
+  /// Quick Print (small / unknown customer): type + pages + amount only,
+  /// no name. Adds to the Printing total for the date.
+  Future<void> quickPrint({
+    required String type,
+    required int pages,
+    required double amount,
+    required String source,
+    required bool flatRate,
+    String breakdown = '',
+  }) async {
+    await createSale({
+      'type': 'printing',
+      'desc': '$type × $pages',
+      'customer': '',
+      'phone': '',
+      'amount': amount,
+      'profit': amount,
+      'qty': pages,
+      'payment': 'Cash',
+      'date': Ui.todayKey(),
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    });
+    await add('printing', {
+      'ptype': type,
+      'desc': '$type × $pages',
+      'breakdown': breakdown,
+      'source': source,
+      'flatRate': flatRate,
+      'pages': pages,
+      'customer': '',
+      'phone': '',
+      'kind': 'small',
+      'status': 'Done',
+      'payment': 'Cash',
+      'amount': amount,
+      'date': Ui.todayKey(),
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    });
+    await _setCash(cashBalance + amount);
+  }
+
+  /// Linked Print (big job): customer name + phone required, status
+  /// Pending → Done. Payment Cash (cash up now) or Udhar (Balance Due up).
+  Future<String> linkedPrint({
+    required String type,
+    required int pages,
+    required double amount,
+    required String source,
+    required bool flatRate,
+    required String customer,
+    required String phone,
+    String breakdown = '',
+    String payment = 'Cash',
+  }) async {
+    final id = await add('printing', {
+      'ptype': type,
+      'desc': '$type × $pages',
+      'breakdown': breakdown,
+      'source': source,
+      'flatRate': flatRate,
+      'pages': pages,
+      'customer': customer,
+      'phone': phone,
+      'kind': 'linked',
+      'status': 'Pending',
+      'payment': payment,
+      'amount': amount,
+      'date': Ui.todayKey(),
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    });
+    await createSale({
+      'type': 'printing',
+      'desc': '$type × $pages — $customer',
+      'customer': customer,
+      'phone': phone,
+      'amount': amount,
+      'profit': amount,
+      'qty': pages,
+      'payment': payment,
+      'date': Ui.todayKey(),
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    });
+    if (payment == 'Cash') {
+      await _setCash(cashBalance + amount);
+    } else {
+      await saveCustomer(
+        name: customer,
+        phone: phone,
+        balanceDelta: amount,
+        spentDelta: amount,
+        payment: 'Udhar',
+      );
+    }
+    return id;
+  }
+
+  /// Marks a linked print job Done (WhatsApp "ready" message is built by
+  /// the UI from [printReadyMessage]).
+  Future<void> markPrintDone(String jobId) async {
+    await update('printing', jobId, {'status': 'Done'});
+  }
+
+  // ---------- Phase 4 — Invoices (New Sale) ----------
+
+  String nextInvoiceNumberForToday() {
+    final today = Ui.todayKey();
+    final todays = col('invoices')
+        .where((i) => i['date'] == today)
+        .map((i) => (i['number'] as String?) ?? '');
+    return invoiceNumber(today, nextInvoiceSeq(todays, today));
+  }
+
+  /// Creates a mixed invoice: stock + printing + service lines in ONE
+  /// invoice. Load and Online are NOT invoice lines (own screens).
+  ///
+  /// Effects on save: stock down per stock line; Cash / the picked online
+  /// account up by Paid now; Balance Due up by (Total − Paid); service
+  /// and linked-print lines create Pending to-dos. Returns the invoice
+  /// number. Throws when paid > total.
+  Future<String> createInvoice({
+    required List<InvoiceLine> lines,
+    required double paidNow,
+    required String pocket, // Cash / Easypaisa / JazzCash / UBL / BoK / Udhar
+    String customer = '',
+    String phone = '',
+    String address = '',
+  }) async {
+    if (lines.isEmpty) throw ArgumentError('Invoice has no lines.');
+    final totals = invoiceTotals(lines, paidNow);
+    if (paidNow > totals.total + 0.01) {
+      throw ArgumentError('Paid now cannot be more than the total.');
+    }
+    final number = nextInvoiceNumberForToday();
+    final date = Ui.todayKey();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await add('invoices', {
+      'number': number,
+      'customer': customer,
+      'phone': phone,
+      'address': address,
+      'lines': lines
+          .map(
+            (l) => {
+              'kind': l.kind,
+              'name': l.name,
+              'price': l.price,
+              'qty': l.qty,
+              'total': l.total,
+            },
+          )
+          .toList(),
+      'subtotal': totals.subtotal,
+      'total': totals.total,
+      'paid': paidNow,
+      'due': totals.due,
+      'pocket': pocket,
+      'date': date,
+      'ts': now,
+    });
+    for (final line in lines) {
+      final tp = turnoverProfitFor(
+        kind: line.kind,
+        amount: line.total,
+        buy: 0,
+        sell: line.price,
+        qty: line.qty,
+      );
+      await createSale({
+        'type': line.kind,
+        'desc': line.name,
+        'customer': customer,
+        'phone': phone,
+        'amount': line.total,
+        'profit': line.kind == 'product'
+            ? tp.profit
+            : line.total, // service/printing: whole fee is earning
+        'qty': line.qty,
+        'payment': pocket,
+        'invoice': number,
+        'date': date,
+        'ts': now,
+      });
+      if (line.kind == 'product' && line.productId != null) {
+        await adjustStock(line.productId!, -line.qty, sold: true);
+      }
+      if (line.kind == 'service' || line.kind == 'printing') {
+        final orderId = await add('orders', {
+          'service': line.name,
+          'customer': customer,
+          'phone': phone,
+          'total': line.total,
+          'advance': 0,
+          'balance': line.total,
+          'status': 'Pending',
+          'payment': pocket,
+          'date': date,
+          'ts': now,
+        });
+        final order = col('orders').firstWhere((o) => o['id'] == orderId);
+        await addTodoForOrder(order);
+      }
+    }
+    if (paidNow > 0) {
+      if (pocket == 'Cash') {
+        await _setCash(cashBalance + paidNow);
+      } else if (pocket != 'Udhar') {
+        await _setAccountBalance(pocket, onlineBalance(pocket) + paidNow);
+      }
+    }
+    if (customer.isNotEmpty) {
+      await saveCustomer(
+        name: customer,
+        phone: phone,
+        address: address,
+        balanceDelta: totals.due,
+        spentDelta: totals.total,
+        payment: pocket,
+      );
+    }
+    return number;
+  }
+
+  /// Pay Udhar (collect khata): Cash +amount, customer Balance Due
+  /// −amount. Returns the new balance.
+  Future<double> payUdhar(String customerId, double amount) async {
+    if (amount <= 0) throw ArgumentError('Amount must be > 0.');
+    final row = col('customers')
+        .where((c) => c['id'] == customerId)
+        .firstOrNull;
+    if (row == null) throw ArgumentError('Customer not found.');
+    final bal = (row['balance'] as num?)?.toDouble() ?? 0;
+    final paid = amount.clamp(0, bal);
+    await update('customers', customerId, {
+      'balance': roundMoney(bal - paid),
+      'lastPayment': 'Cash',
+      'lastVisit': Ui.todayKey(),
+    });
+    await _setCash(cashBalance + paid);
+    return roundMoney(bal - paid);
+  }
+
+  /// One-khata customer profile: spent split by category, ONE Balance Due
+  /// total, last visit, pending jobs.
+  Map<String, dynamic> customerProfile(String customerId) {
+    final row = col('customers')
+        .where((c) => c['id'] == customerId)
+        .firstOrNull;
+    if (row == null) return {};
+    final name = (row['name'] as String?) ?? '';
+    final phone = (row['phone'] as String?) ?? '';
+    final spent = <String, double>{
+      'Sales': 0,
+      'Printing': 0,
+      'Services': 0,
+      'Load': 0,
+      'Online': 0,
+    };
+    for (final s in col('sales')) {
+      if ((s['customer'] as String?) != name &&
+          (s['phone'] as String?) != phone) {
+        continue;
+      }
+      final amt = (s['amount'] as num?)?.toDouble() ?? 0;
+      switch (s['type']) {
+        case 'product':
+          spent['Sales'] = spent['Sales']! + amt;
+        case 'printing':
+          spent['Printing'] = spent['Printing']! + amt;
+        case 'service':
+          spent['Services'] = spent['Services']! + amt;
+        case 'load':
+          spent['Load'] = spent['Load']! + amt;
+        case 'online':
+          spent['Online'] = spent['Online']! + amt;
+      }
+    }
+    final pending = col('orders')
+        .where(
+          (o) =>
+              ((o['customer'] as String?) == name ||
+                  (o['phone'] as String?) == phone) &&
+              o['status'] != 'Completed',
+        )
+        .length;
+    final pendingPrints = col('printing')
+        .where(
+          (p) =>
+              ((p['customer'] as String?) == name ||
+                  (p['phone'] as String?) == phone) &&
+              p['status'] == 'Pending',
+        )
+        .length;
+    return {
+      'customer': row,
+      'spent': spent,
+      'totalSpent': spent.values.fold(0.0, (a, v) => a + v),
+      'balanceDue': (row['balance'] as num?)?.toDouble() ?? 0,
+      'lastVisit': row['lastVisit'] ?? '—',
+      'pendingJobs': pending + pendingPrints,
+    };
+  }
+
+  // ---------- Phase 4 — Reports + Cash Close ----------
+
+  /// Category report for a date range, optionally filtered by customer
+  /// name/phone and payment pocket. Categories: Sales, Printing, Services,
+  /// Load, Online. Each: earned (profit), cash received, udhar given,
+  /// commission/fee earned.
+  Map<String, Map<String, double>> categoryReport({
+    required String from,
+    required String to,
+    String customer = '',
+    String payment = '',
+  }) {
+    final cats = {
+      'Sales': <String, double>{
+        'earned': 0,
+        'cash': 0,
+        'udhar': 0,
+        'commission': 0,
+      },
+      'Printing': <String, double>{
+        'earned': 0,
+        'cash': 0,
+        'udhar': 0,
+        'commission': 0,
+      },
+      'Services': <String, double>{
+        'earned': 0,
+        'cash': 0,
+        'udhar': 0,
+        'commission': 0,
+      },
+      'Load': <String, double>{
+        'earned': 0,
+        'cash': 0,
+        'udhar': 0,
+        'commission': 0,
+      },
+      'Online': <String, double>{
+        'earned': 0,
+        'cash': 0,
+        'udhar': 0,
+        'commission': 0,
+      },
+    };
+    String catFor(String type) => switch (type) {
+      'product' => 'Sales',
+      'printing' => 'Printing',
+      'service' => 'Services',
+      'load' => 'Load',
+      'online' || 'recharge' => 'Online',
+      _ => 'Sales',
+    };
+    for (final s in col('sales')) {
+      final d = (s['date'] as String?) ?? '';
+      if (d.compareTo(from) < 0 || d.compareTo(to) > 0) continue;
+      if (customer.isNotEmpty) {
+        final name = (s['customer'] as String?) ?? '';
+        final ph = (s['phone'] as String?) ?? '';
+        if (!name.toLowerCase().contains(customer.toLowerCase()) &&
+            !ph.contains(customer)) {
+          continue;
+        }
+      }
+      final pay = (s['payment'] as String?) ?? '';
+      if (payment.isNotEmpty && pay != payment) continue;
+      final cat = catFor((s['type'] as String?) ?? '');
+      final row = cats[cat]!;
+      final amt = (s['amount'] as num?)?.toDouble() ?? 0;
+      final profit = (s['profit'] as num?)?.toDouble() ?? 0;
+      row['earned'] = row['earned']! + profit;
+      if (pay == 'Udhar') {
+        row['udhar'] = row['udhar']! + amt;
+      } else {
+        row['cash'] = row['cash']! + amt;
+      }
+      if (cat == 'Load' || cat == 'Online') {
+        row['commission'] = row['commission']! + profit;
+      }
+    }
+    return cats;
+  }
+
+  /// Cash Close for today, computed from live balances (Buy Load is
+  /// already reflected in cash/load — it is NOT subtracted again).
+  /// Saves a cashDays record and carries the closing cash as tomorrow's
+  /// opening. Returns null when the day is already closed.
+  Future<Map<String, dynamic>?> closeDay() async {
+    final today = Ui.todayKey();
+    if (col('cashDays').any((d) => d['date'] == today)) return null;
+    final close = cashClose(
+      cashStarted: cashOpening,
+      closingCash: cashBalance,
+      loadTotal: loadTotal(),
+      onlineTotal: onlineTotal(),
+      earnedToday: todayEarned(),
+      expensesToday: todayExpenses(),
+    );
+    final load = loadDaySummary(today);
+    final online = col('onlineAccounts')
+        .map(
+          (a) => {
+            'name': a['name'],
+            'started': (a['opening'] as num?)?.toDouble() ?? 0,
+            'now': (a['balance'] as num?)?.toDouble() ?? 0,
+          },
+        )
+        .toList();
+    final record = {
+      'id': today,
+      'date': today,
+      'opening': close.cashStarted,
+      'income': close.earnedToday,
+      'expenses': close.expensesToday,
+      'closing': close.closingCash,
+      'loadTotal': close.loadTotal,
+      'onlineTotal': close.onlineTotal,
+      'totalMoney': close.total,
+      'profit': close.profit,
+      'loadPurchased': load['purchased'],
+      'loadGiven': load['given'],
+      'loadDeducted': load['deducted'],
+      'loadCommission': load['commission'],
+      'loadRemaining': load['remaining'],
+      'onlineAccounts': online,
+      'locked': true,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    await add('cashDays', record);
+    // Carry closing cash as tomorrow's opening. Load / online balances
+    // carry themselves — they are live balances, not daily figures.
+    money['cashOpening'] = close.closingCash;
+    await _saveProfileDoc();
+    notifyListeners();
+    return record;
+  }
+
   // ---------- backup / restore ----------
 
   String exportJson() {
@@ -527,6 +1298,7 @@ class ShopStore extends ChangeNotifier {
       'etRates': etRates,
       'printRates': printRates,
       'printRateCard': printRateCard.toMap(),
+      'money': money,
       'thankYouTemplate': thankYouTemplate,
       for (final c in kCollections) c: col(c),
     };
@@ -553,6 +1325,9 @@ class ShopStore extends ChangeNotifier {
       printRateCard = PrintRateCard.fromMap(
         Map<String, dynamic>.from(data['printRateCard'] as Map),
       );
+    }
+    if (data['money'] is Map) {
+      money = Map<String, dynamic>.from(data['money'] as Map);
     }
     for (final c in kCollections) {
       if (data[c] is List) {

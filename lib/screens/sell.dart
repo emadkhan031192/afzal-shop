@@ -2,10 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../core/logic.dart';
+import '../core/money.dart';
 import '../core/printing_rates.dart';
 import '../core/theme.dart';
 import '../data/store.dart';
 import '../widgets/thank_you.dart';
+import 'money.dart';
 
 /// Full-screen QR / barcode scanner. Calls [onCode] once with the first
 /// code detected, then pops.
@@ -196,7 +198,13 @@ class _SellScreenState extends State<SellScreen> {
       });
       return;
     }
-    final rate = (store.printRates[type] as num?)?.toDouble() ?? 0;
+    // Other types: stored rate when set, otherwise the B&W rate — no
+    // fixed rate invented for Photocopy / Photo / Scanning / ID Card.
+    final rate = otherPrintRate(
+      type: type,
+      storedRates: store.printRates,
+      bwTier1: store.printRateCard.bwTier1,
+    );
     final qty = await Ui.moneyPrompt(
       context,
       title: 'Quantity — $type',
@@ -249,7 +257,13 @@ class _SellScreenState extends State<SellScreen> {
       builder: (ctx) => SimpleDialog(
         title: const Text('Provider'),
         children: [
-          for (final p in ['Easypaisa', 'JazzCash', 'Bank'])
+          for (final p in [
+            'Easypaisa',
+            'JazzCash',
+            'UBL',
+            'Bank of Khyber',
+            'Bank',
+          ])
             SimpleDialogOption(
               onPressed: () => Navigator.pop(ctx, p),
               child: Text(p),
@@ -493,6 +507,13 @@ class _SellScreenState extends State<SellScreen> {
               spacing: 8,
               children: [
                 ActionChip(
+                  label: const Text('New Sale (Invoice)'),
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const InvoicePage()),
+                  ),
+                ),
+                ActionChip(
                   label: const Text('Service'),
                   onPressed: _pickService,
                 ),
@@ -635,7 +656,13 @@ class _SellScreenState extends State<SellScreen> {
                       value: 'JazzCash',
                       child: Text('JazzCash'),
                     ),
+                    DropdownMenuItem(value: 'UBL', child: Text('UBL')),
+                    DropdownMenuItem(
+                      value: 'Bank of Khyber',
+                      child: Text('Bank of Khyber'),
+                    ),
                     DropdownMenuItem(value: 'Bank', child: Text('Bank')),
+                    DropdownMenuItem(value: 'Udhar', child: Text('Udhar')),
                   ],
                   onChanged: (v) => setState(() => _payment = v ?? 'Cash'),
                 ),

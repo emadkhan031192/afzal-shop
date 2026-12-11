@@ -4,10 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../core/crash_log.dart';
 import '../core/logic.dart';
+import '../core/money.dart';
 import '../core/printing_rates.dart';
 import '../core/theme.dart';
 import '../data/store.dart';
+import '../widgets/store_scope.dart';
+import 'money.dart';
 
 /// "More" hub — the sections that live off the bottom nav: Customers +
 /// Khata, Cash Register, Expenses, Vendors, Printing, Recharge, Online
@@ -19,6 +23,14 @@ class MoreHubPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final items = [
+      ('New Sale (Invoice)', Icons.receipt_long, () => const InvoicePage()),
+      ('Invoices', Icons.receipt, () => const InvoicesPage()),
+      ('Load', Icons.phone_android, () => const LoadPage()),
+      (
+        'Online Accounts',
+        Icons.account_balance,
+        () => const OnlineAccountsPage(),
+      ),
       ('Customers & Khata', Icons.people, () => const CustomersPage()),
       ('Cash Register', Icons.point_of_sale, () => const CashPage()),
       ('Expenses', Icons.money_off, () => const ExpensesPage()),
@@ -241,6 +253,24 @@ class CustomersPage extends StatelessWidget {
                 ' · Last visit: ${c['lastVisit'] as String? ?? '—'}',
               ),
             const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) =>
+                          CustomerProfilePage(customerId: c['id'] as String),
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.person),
+                label: const Text('Open full profile (spent, khata, jobs)'),
+              ),
+            ),
+            const SizedBox(height: 8),
             Row(
               children: [
                 Expanded(
@@ -333,10 +363,6 @@ class CashPage extends StatefulWidget {
 }
 
 class _CashPageState extends State<CashPage> {
-  final _opening = TextEditingController();
-  final _income = TextEditingController();
-  final _expense = TextEditingController();
-
   @override
   Widget build(BuildContext context) {
     final store = _store(context);
@@ -345,18 +371,22 @@ class _CashPageState extends State<CashPage> {
         .col('cashDays')
         .where((d) => d['date'] == today)
         .firstOrNull;
-    final opening = double.tryParse(_opening.text) ?? 0;
-    final income = double.tryParse(_income.text) ?? 0;
-    final expense = double.tryParse(_expense.text) ?? 0;
-    final closing = closingAmount(
-      opening: opening,
-      income: income,
-      expenses: expense,
+    // Computed from live balances — never typed in by hand, so Buy Load
+    // cannot be double-counted (it already moved Cash −Invested and
+    // Load +Worth when it was bought).
+    final close = cashClose(
+      cashStarted: store.cashOpening,
+      closingCash: store.cashBalance,
+      loadTotal: store.loadTotal(),
+      onlineTotal: store.onlineTotal(),
+      earnedToday: store.todayEarned(),
+      expensesToday: store.todayExpenses(),
     );
+    final load = store.loadDaySummary(today);
     return StorePage(
       store: store,
       child: Scaffold(
-        appBar: AppBar(title: const Text('Cash Register')),
+        appBar: AppBar(title: const Text('Cash Register — Close Day')),
         body: ListView(
           padding: const EdgeInsets.all(16),
           children: [
@@ -368,58 +398,86 @@ class _CashPageState extends State<CashPage> {
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: Text(
-                  'Day $today is CLOSED — closing ${rs((closed['closing'] as num?)?.toDouble() ?? 0)}. '
-                  'Locked; start a new day tomorrow.',
+                  'Day $today is CLOSED — Total Money '
+                  '${rs((closed['totalMoney'] as num?)?.toDouble() ?? 0)} '
+                  '(Cash ${rs((closed['closing'] as num?)?.toDouble() ?? 0)}). '
+                  'Closing cash carries as tomorrow\'s opening. Locked; '
+                  'start a new day tomorrow.',
                   style: const TextStyle(fontWeight: FontWeight.bold),
                 ),
               )
             else ...[
-              TextField(
-                controller: _opening,
-                keyboardType: TextInputType.number,
-                decoration: Ui.dec('Opening cash Rs'),
-                onChanged: (_) => setState(() {}),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: _income,
-                keyboardType: TextInputType.number,
-                decoration: Ui.dec('Income today Rs'),
-                onChanged: (_) => setState(() {}),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: _expense,
-                keyboardType: TextInputType.number,
-                decoration: Ui.dec('Expenses today Rs'),
-                onChanged: (_) => setState(() {}),
-              ),
-              const SizedBox(height: 16),
-              Text(
-                'Closing: ${rs(closing)}',
-                style: const TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                ),
+              const Text(
+                'Computed from today\'s real sales — no hand typing, so '
+                'nothing is double-counted.',
+                style: TextStyle(color: ShopTheme.muted),
               ),
               const SizedBox(height: 12),
+              _closeRow('Cash started (opening)', close.cashStarted),
+              _closeRow('Earned today', close.earnedToday),
+              _closeRow('Expenses today', close.expensesToday),
+              _closeRow("Today's Profit (earned − expenses)", close.profit),
+              const Divider(),
+              _closeRow('Closing cash', close.closingCash, bold: true),
+              _closeRow('Load balance (all companies)', close.loadTotal),
+              _closeRow('Online accounts total', close.onlineTotal),
+              _closeRow(
+                'TOTAL MONEY (Cash + Load + Online)',
+                close.total,
+                bold: true,
+              ),
+              const Divider(),
+              const Text(
+                'Load today',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              _closeRow('Purchased (invested)', load['purchased'] ?? 0),
+              _closeRow('Given', load['given'] ?? 0),
+              _closeRow('Deducted', load['deducted'] ?? 0),
+              _closeRow('Remaining load', load['remaining'] ?? 0),
+              _closeRow('Commission earned', load['commission'] ?? 0),
+              const Divider(),
+              const Text(
+                'Online accounts — now',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              ...store
+                  .col('onlineAccounts')
+                  .map(
+                    (a) => _closeRow(
+                      a['name'] as String? ?? '',
+                      (a['balance'] as num?)?.toDouble() ?? 0,
+                    ),
+                  ),
+              const SizedBox(height: 16),
               FilledButton(
                 onPressed: () async {
-                  await store.add('cashDays', {
-                    'id': today,
-                    'date': today,
-                    'opening': opening,
-                    'income': income,
-                    'expenses': expense,
-                    'closing': closing,
-                    'locked': true,
-                    'ts': DateTime.now().millisecondsSinceEpoch,
-                  });
-                  if (mounted) {
-                    Ui.snack(context, 'Day closed and saved — ${rs(closing)}.');
-                  }
+                  final record = await store.closeDay();
+                  if (!mounted) return;
+                  Ui.snack(
+                    context,
+                    record == null
+                        ? 'Day already closed.'
+                        : 'Day closed — Total Money '
+                              '${rs((record['totalMoney'] as num?)?.toDouble() ?? 0)}. '
+                              'Closing cash carries as tomorrow\'s opening.',
+                  );
                 },
                 child: const Text('Close Day (save + lock)'),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton(
+                onPressed: () async {
+                  final opening = await Ui.moneyPrompt(
+                    context,
+                    title: 'Cash opening (carried from yesterday)',
+                    initial: store.cashOpening,
+                  );
+                  if (opening == null) return;
+                  store.money['cashOpening'] = opening;
+                  await store.saveProfile();
+                },
+                child: const Text('Correct cash opening'),
               ),
             ],
             const Divider(height: 32),
@@ -432,7 +490,16 @@ class _CashPageState extends State<CashPage> {
                 .map(
                   (d) => ListTile(
                     title: Text(d['date'] as String? ?? ''),
-                    trailing: Text(rs((d['closing'] as num?)?.toDouble() ?? 0)),
+                    subtitle: Text(
+                      'Profit ${rs((d['profit'] as num?)?.toDouble() ?? 0)}',
+                    ),
+                    trailing: Text(
+                      rs(
+                        (d['totalMoney'] as num?)?.toDouble() ??
+                            (d['closing'] as num?)?.toDouble() ??
+                            0,
+                      ),
+                    ),
                   ),
                 ),
           ],
@@ -440,6 +507,23 @@ class _CashPageState extends State<CashPage> {
       ),
     );
   }
+
+  Widget _closeRow(String label, double value, {bool bold = false}) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 3),
+    child: Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Text(
+          label,
+          style: bold ? const TextStyle(fontWeight: FontWeight.bold) : null,
+        ),
+        Text(
+          rs(value),
+          style: bold ? const TextStyle(fontWeight: FontWeight.bold) : null,
+        ),
+      ],
+    ),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -465,7 +549,8 @@ class ExpensesPage extends StatelessWidget {
                   return ListTile(
                     title: Text(e['desc'] as String? ?? ''),
                     subtitle: Text(
-                      '${e['category'] ?? ''} · ${e['date'] ?? ''}',
+                      '${e['category'] ?? ''} · ${e['date'] ?? ''}'
+                      '${(e['pocket'] as String?)?.isNotEmpty == true ? ' · Pocket: ${e['pocket']}' : ''}',
                     ),
                     trailing: Text(rs((e['amount'] as num?)?.toDouble() ?? 0)),
                   );
@@ -481,13 +566,33 @@ class ExpensesPage extends StatelessWidget {
             if (desc == null || desc.isEmpty) return;
             final amt = await Ui.moneyPrompt(context, title: 'Amount — $desc');
             if (amt == null) return;
-            await store.add('expenses', {
-              'desc': desc,
-              'category': 'General',
-              'amount': amt,
-              'date': Ui.todayKey(),
-              'ts': DateTime.now().millisecondsSinceEpoch,
-            });
+            final pocket = await showDialog<String>(
+              context: context,
+              builder: (ctx) => SimpleDialog(
+                title: const Text('Which pocket pays?'),
+                children: [
+                  for (final p in [
+                    'Cash',
+                    ...store
+                        .col('onlineAccounts')
+                        .map((a) => a['name'] as String),
+                  ])
+                    SimpleDialogOption(
+                      onPressed: () => Navigator.pop(ctx, p),
+                      child: Text(p),
+                    ),
+                ],
+              ),
+            );
+            if (pocket == null) return;
+            await store.addExpensePocket(
+              desc: desc,
+              amount: amt,
+              pocket: pocket,
+            );
+            if (context.mounted) {
+              Ui.snack(context, 'Expense saved — $pocket −${rs(amt)}.');
+            }
           },
           child: const Icon(Icons.add),
         ),
@@ -637,6 +742,60 @@ class PrintingPage extends StatelessWidget {
                   ),
                 ),
             const Divider(),
+            // Phase 4 — daily printing summary: Quick (small) vs Linked.
+            Builder(
+              builder: (_) {
+                final split = printingDaySplit(
+                  store
+                      .col('printing')
+                      .where((j) => j['date'] == Ui.todayKey()),
+                );
+                return Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Printing today',
+                          style: TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                        const SizedBox(height: 4),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text('Quick / small (${split.smallCount} jobs)'),
+                            Text(rs(split.smallTotal)),
+                          ],
+                        ),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text('Linked (${split.linkedCount} jobs)'),
+                            Text(rs(split.linkedTotal)),
+                          ],
+                        ),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text(
+                              'Total today',
+                              style: TextStyle(fontWeight: FontWeight.bold),
+                            ),
+                            Text(
+                              rs(split.smallTotal + split.linkedTotal),
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
             const Padding(
               padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
               child: Text(
@@ -644,24 +803,47 @@ class PrintingPage extends StatelessWidget {
                 style: TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
-            ...store
-                .col('printing')
-                .map(
-                  (j) => ListTile(
-                    title: Text(j['desc'] as String? ?? ''),
-                    subtitle: Text(
-                      [
-                        if ((j['source'] as String? ?? '').isNotEmpty)
-                          j['source'] as String,
-                        if ((j['breakdown'] as String? ?? '').isNotEmpty)
-                          j['breakdown'] as String,
-                        '${j['customer'] ?? ''} · ${j['date'] ?? ''}',
-                      ].join('\n'),
-                    ),
-                    isThreeLine: (j['breakdown'] as String? ?? '').isNotEmpty,
-                    trailing: Text(rs((j['amount'] as num?)?.toDouble() ?? 0)),
-                  ),
+            ...store.col('printing').map((j) {
+              final linked = (j['kind'] as String?) == 'linked';
+              final pending = (j['status'] as String?) == 'Pending';
+              final phone = (j['phone'] as String?) ?? '';
+              final amount = (j['amount'] as num?)?.toDouble() ?? 0;
+              return ListTile(
+                title: Text(j['desc'] as String? ?? ''),
+                subtitle: Text(
+                  [
+                    if ((j['source'] as String? ?? '').isNotEmpty)
+                      j['source'] as String,
+                    if ((j['breakdown'] as String? ?? '').isNotEmpty)
+                      j['breakdown'] as String,
+                    '${j['customer'] ?? ''} · ${j['date'] ?? ''}'
+                        '${linked ? ' · ${pending ? 'Pending' : 'Done'}' : ''}',
+                  ].join('\n'),
                 ),
+                isThreeLine: (j['breakdown'] as String? ?? '').isNotEmpty,
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(rs(amount)),
+                    if (linked && pending)
+                      TextButton(
+                        onPressed: () async {
+                          await store.markPrintDone(j['id'] as String);
+                          if (phone.isEmpty) return;
+                          if (!context.mounted) return;
+                          final uri = Uri.parse(
+                            waLink(phone, printReadyMessage(amount: amount)),
+                          );
+                          if (await canLaunchUrl(uri)) {
+                            await launchUrl(uri);
+                          }
+                        },
+                        child: const Text('Done + WhatsApp'),
+                      ),
+                  ],
+                ),
+              );
+            }),
           ],
         ),
         floatingActionButton: FloatingActionButton(
@@ -764,6 +946,13 @@ class _PrintJobDialogState extends State<_PrintJobDialog> {
   bool _flatRate = false;
   PrintSource _source = PrintSource.walkIn;
   final _pagesCtrl = TextEditingController(text: '1');
+  // Phase 4 — Linked Print (big job): name + phone required, Pending →
+  // Done with one-tap WhatsApp. Unticked = Quick Print (small / unknown
+  // customer): type + pages + amount only, no name.
+  bool _linkCustomer = false;
+  final _customer = TextEditingController();
+  final _phone = TextEditingController();
+  String _payment = 'Cash';
 
   ShopStore get store => widget.store;
 
@@ -784,12 +973,21 @@ class _PrintJobDialogState extends State<_PrintJobDialog> {
   double get _total {
     final p = _price;
     if (p != null) return p.total;
-    return ((store.printRates[_type] as num?)?.toDouble() ?? 0) * _pages;
+    // Other types (Photocopy / Photo / Scanning / ID Card): stored rate
+    // when set, otherwise the B&W rate — no fixed rate invented.
+    return otherPrintRate(
+          type: _type,
+          storedRates: store.printRates,
+          bwTier1: store.printRateCard.bwTier1,
+        ) *
+        _pages;
   }
 
   @override
   void dispose() {
     _pagesCtrl.dispose();
+    _customer.dispose();
+    _phone.dispose();
     super.dispose();
   }
 
@@ -853,6 +1051,33 @@ class _PrintJobDialogState extends State<_PrintJobDialog> {
               onChanged: (v) =>
                   setState(() => _source = v ?? PrintSource.walkIn),
             ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Link this customer (big job)'),
+              subtitle: const Text(
+                'ON = linked print: name + phone required, job stays '
+                'Pending until Done (then one-tap WhatsApp). OFF = quick '
+                'print: no name, counted in today\'s small total.',
+              ),
+              value: _linkCustomer,
+              onChanged: (v) => setState(() => _linkCustomer = v),
+            ),
+            if (_linkCustomer) ...[
+              LinkCustomerField(nameCtrl: _customer, phoneCtrl: _phone),
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                initialValue: _payment,
+                decoration: Ui.dec('Payment'),
+                items: const [
+                  DropdownMenuItem(value: 'Cash', child: Text('Cash')),
+                  DropdownMenuItem(
+                    value: 'Udhar',
+                    child: Text('Udhar (Balance Due up)'),
+                  ),
+                ],
+                onChanged: (v) => setState(() => _payment = v ?? 'Cash'),
+              ),
+            ],
             const SizedBox(height: 12),
             Container(
               width: double.infinity,
@@ -908,35 +1133,45 @@ class _PrintJobDialogState extends State<_PrintJobDialog> {
               : () async {
                   final amount = _total;
                   final breakdown = price?.lines.join('  ·  ') ?? '';
-                  final desc = _kind != null
-                      ? '$_type × $_pages pages'
-                      : '$_type × $_pages';
-                  await store.createSale({
-                    'type': 'printing',
-                    'desc': breakdown.isEmpty ? desc : '$desc ($breakdown)',
-                    'customer': '',
-                    'phone': '',
-                    'amount': amount,
-                    'profit': amount,
-                    'qty': _pages,
-                    'date': Ui.todayKey(),
-                    'ts': DateTime.now().millisecondsSinceEpoch,
-                  });
-                  await store.add('printing', {
-                    'ptype': _type,
-                    'desc': desc,
-                    'breakdown': breakdown,
-                    'source': _source.label,
-                    'flatRate': _flatRate,
-                    'pages': _pages,
-                    'customer': '',
-                    'amount': amount,
-                    'date': Ui.todayKey(),
-                    'ts': DateTime.now().millisecondsSinceEpoch,
-                  });
+                  if (_linkCustomer &&
+                      (_customer.text.trim().isEmpty ||
+                          _phone.text.trim().isEmpty)) {
+                    Ui.snack(
+                      context,
+                      'Linked print needs a customer name AND phone.',
+                    );
+                    return;
+                  }
+                  if (_linkCustomer) {
+                    await store.linkedPrint(
+                      type: _type,
+                      pages: _pages,
+                      amount: amount,
+                      source: _source.label,
+                      flatRate: _flatRate,
+                      customer: _customer.text.trim(),
+                      phone: _phone.text.trim(),
+                      breakdown: breakdown,
+                      payment: _payment,
+                    );
+                  } else {
+                    await store.quickPrint(
+                      type: _type,
+                      pages: _pages,
+                      amount: amount,
+                      source: _source.label,
+                      flatRate: _flatRate,
+                      breakdown: breakdown,
+                    );
+                  }
                   if (context.mounted) {
                     Navigator.pop(context);
-                    Ui.snack(context, 'Printing sale saved — ${rs(amount)}.');
+                    Ui.snack(
+                      context,
+                      _linkCustomer
+                          ? 'Linked print saved — Pending (Rs ${amount.toStringAsFixed(0)}).'
+                          : 'Printing sale saved — ${rs(amount)}.',
+                    );
                   }
                 },
           child: const Text('Save sale'),
@@ -962,6 +1197,20 @@ class RechargePage extends StatelessWidget {
         appBar: AppBar(title: const Text('Mobile Recharge')),
         body: ListView(
           children: [
+            ListTile(
+              leading: const Icon(Icons.phone_android),
+              title: const Text('Buy Load / Sell Load (end of day)'),
+              subtitle: const Text(
+                'Load balances per company, bonus, and the one '
+                'end-of-day sale entry.',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const LoadPage()),
+              ),
+            ),
+            const Divider(),
             const Padding(
               padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
               child: Text(
@@ -1048,8 +1297,14 @@ class _OnlinePageState extends State<OnlinePage> {
   @override
   Widget build(BuildContext context) {
     final store = _store(context);
-    final send = (store.etRates['send'] as num?)?.toDouble() ?? 10;
-    final withdraw = (store.etRates['withdraw'] as num?)?.toDouble() ?? 20;
+    // Phase 4 rates live in money['onlineRates'] (send 10 / withdraw 20
+    // per Rs 1,000 by default — same for UBL / Bank of Khyber, editable
+    // here and in Settings).
+    final rates = Map<String, dynamic>.from(
+      (store.money['onlineRates'] as Map?) ?? {'send': 10.0, 'withdraw': 20.0},
+    );
+    final send = (rates['send'] as num?)?.toDouble() ?? 10;
+    final withdraw = (rates['withdraw'] as num?)?.toDouble() ?? 20;
     final txns = store.col('etxns');
     return StorePage(
       store: store,
@@ -1058,6 +1313,56 @@ class _OnlinePageState extends State<OnlinePage> {
         body: ListView(
           padding: const EdgeInsets.only(bottom: 24),
           children: [
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Account balances',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    ...store
+                        .col('onlineAccounts')
+                        .map(
+                          (a) => Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(a['name'] as String? ?? ''),
+                              Text(
+                                rs((a['balance'] as num?)?.toDouble() ?? 0),
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const OnlineAccountsPage(),
+                          ),
+                        ),
+                        icon: const Icon(Icons.account_balance),
+                        label: const Text('Send / Withdraw / Deposit'),
+                      ),
+                    ),
+                    const Text(
+                      'Only the linked account ever moves — sending from '
+                      'Easypaisa never touches JazzCash, UBL or Bank of '
+                      'Khyber.',
+                      style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+            ),
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(16),
@@ -1079,8 +1384,11 @@ class _OnlinePageState extends State<OnlinePage> {
                               text: send.toStringAsFixed(0),
                             ),
                             onSubmitted: (v) async {
-                              store.etRates['send'] =
-                                  double.tryParse(v) ?? send;
+                              final r = Map<String, dynamic>.from(
+                                (store.money['onlineRates'] as Map?) ?? {},
+                              );
+                              r['send'] = double.tryParse(v) ?? send;
+                              store.money['onlineRates'] = r;
                               await store.saveProfile();
                               setState(() {});
                             },
@@ -1095,8 +1403,11 @@ class _OnlinePageState extends State<OnlinePage> {
                               text: withdraw.toStringAsFixed(0),
                             ),
                             onSubmitted: (v) async {
-                              store.etRates['withdraw'] =
-                                  double.tryParse(v) ?? withdraw;
+                              final r = Map<String, dynamic>.from(
+                                (store.money['onlineRates'] as Map?) ?? {},
+                              );
+                              r['withdraw'] = double.tryParse(v) ?? withdraw;
+                              store.money['onlineRates'] = r;
                               await store.saveProfile();
                               setState(() {});
                             },
@@ -1115,7 +1426,9 @@ class _OnlinePageState extends State<OnlinePage> {
               ),
             ),
             if (txns.isEmpty)
-              Ui.empty('No online transactions yet — add one from Sell.')
+              Ui.empty(
+                'No online transactions yet — add one from Send / Withdraw / Deposit above.',
+              )
             else
               ...txns.map(
                 (t) => ListTile(
@@ -1159,25 +1472,68 @@ class ReportsPage extends StatefulWidget {
 class _ReportsPageState extends State<ReportsPage> {
   DateTime _from = DateTime.now().subtract(const Duration(days: 30));
   DateTime _to = DateTime.now();
+  String _customer = '';
+  String _payment = '';
+  final _customerCtrl = TextEditingController();
 
   String _key(DateTime d) =>
       '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
 
+  void _preset(String name) {
+    final now = DateTime.now();
+    setState(() {
+      switch (name) {
+        case 'Today':
+          _from = now;
+          _to = now;
+        case 'Yesterday':
+          _from = now.subtract(const Duration(days: 1));
+          _to = _from;
+        case 'This Week':
+          _from = now.subtract(const Duration(days: 6));
+          _to = now;
+        case 'This Month':
+          _from = DateTime(now.year, now.month, 1);
+          _to = now;
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _customerCtrl.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final store = _store(context);
+    final from = _key(_from);
+    final to = _key(_to);
     final rows = store.col('sales').where((s) {
       final d = (s['date'] as String?) ?? '';
-      return d.compareTo(_key(_from)) >= 0 && d.compareTo(_key(_to)) <= 0;
+      return d.compareTo(from) >= 0 && d.compareTo(to) <= 0;
     }).toList();
     double sum(String k) =>
         rows.fold(0, (a, e) => a + ((e[k] as num?)?.toDouble() ?? 0));
-    final bySource = <String, double>{};
-    for (final r in rows) {
-      final k = (r['type'] as String?) ?? 'other';
-      bySource[k] =
-          (bySource[k] ?? 0) + ((r['amount'] as num?)?.toDouble() ?? 0);
-    }
+    // Phase 4 — by category, with the same customer / payment filters.
+    final cats = store.categoryReport(
+      from: from,
+      to: to,
+      customer: _customer,
+      payment: _payment,
+    );
+    final earned = {
+      for (final e in cats.entries) e.key: e.value['earned'] ?? 0,
+    };
+    final bestSlowest = bestSlowestCategory(earned);
+    final expensesInRange = store
+        .col('expenses')
+        .where((e) {
+          final d = (e['date'] as String?) ?? '';
+          return d.compareTo(from) >= 0 && d.compareTo(to) <= 0;
+        })
+        .fold(0.0, (a, e) => a + ((e['amount'] as num?)?.toDouble() ?? 0));
     return StorePage(
       store: store,
       child: Scaffold(
@@ -1185,6 +1541,19 @@ class _ReportsPageState extends State<ReportsPage> {
         body: ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final p in [
+                  'Today',
+                  'Yesterday',
+                  'This Week',
+                  'This Month',
+                ])
+                  ActionChip(label: Text(p), onPressed: () => _preset(p)),
+              ],
+            ),
+            const SizedBox(height: 8),
             Row(
               children: [
                 Expanded(
@@ -1198,7 +1567,7 @@ class _ReportsPageState extends State<ReportsPage> {
                       );
                       if (d != null) setState(() => _from = d);
                     },
-                    child: Text('From ${_key(_from)}'),
+                    child: Text('From $from'),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -1213,23 +1582,96 @@ class _ReportsPageState extends State<ReportsPage> {
                       );
                       if (d != null) setState(() => _to = d);
                     },
-                    child: Text('To ${_key(_to)}'),
+                    child: Text('To $to'),
                   ),
                 ),
               ],
             ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _customerCtrl,
+              decoration: Ui.dec(
+                'Filter by customer (name or phone — optional)',
+              ),
+              onChanged: (v) => setState(() => _customer = v.trim()),
+            ),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<String>(
+              initialValue: _payment,
+              decoration: Ui.dec('Filter by payment'),
+              items: const [
+                DropdownMenuItem(value: '', child: Text('All payments')),
+                DropdownMenuItem(value: 'Cash', child: Text('Cash')),
+                DropdownMenuItem(value: 'Udhar', child: Text('Udhar')),
+                DropdownMenuItem(value: 'Easypaisa', child: Text('Easypaisa')),
+                DropdownMenuItem(value: 'JazzCash', child: Text('JazzCash')),
+                DropdownMenuItem(value: 'UBL', child: Text('UBL')),
+                DropdownMenuItem(
+                  value: 'Bank of Khyber',
+                  child: Text('Bank of Khyber'),
+                ),
+              ],
+              onChanged: (v) => setState(() => _payment = v ?? ''),
+            ),
             const SizedBox(height: 16),
             _stat('Revenue (turnover)', sum('amount')),
-            _stat('Profit', sum('profit')),
+            _stat('Profit (earned)', sum('profit')),
+            _stat('Expenses', expensesInRange),
+            _stat('Net (profit − expenses)', sum('profit') - expensesInRange),
             _stat('Sales count', rows.length.toDouble(), money: false),
             const SizedBox(height: 12),
             const Text(
-              'By source',
+              'By category — earned / cash received / udhar given / '
+              'commission or fee',
               style: TextStyle(fontWeight: FontWeight.bold),
             ),
-            ...bySource.entries.map(
-              (e) => ListTile(title: Text(e.key), trailing: Text(rs(e.value))),
+            ...cats.entries.map(
+              (e) => Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        e.key,
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('Earned'),
+                          Text(rs(e.value['earned'] ?? 0)),
+                        ],
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('Cash received'),
+                          Text(rs(e.value['cash'] ?? 0)),
+                        ],
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('Udhar given'),
+                          Text(rs(e.value['udhar'] ?? 0)),
+                        ],
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('Commission / fee earned'),
+                          Text(rs(e.value['commission'] ?? 0)),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ),
+            const SizedBox(height: 8),
+            Text('Best category: ${bestSlowest.best}'),
+            Text('Slowest category: ${bestSlowest.slowest}'),
             const SizedBox(height: 16),
             Row(
               children: [
@@ -1247,7 +1689,7 @@ class _ReportsPageState extends State<ReportsPage> {
                               mimeType: 'application/json',
                             ),
                           ],
-                          text: 'Sales report ${_key(_from)} to ${_key(_to)}',
+                          text: 'Sales report $from to $to',
                         ),
                       );
                     },
@@ -1277,7 +1719,7 @@ class _ReportsPageState extends State<ReportsPage> {
                               mimeType: 'text/csv',
                             ),
                           ],
-                          text: 'Sales report ${_key(_from)} to ${_key(_to)}',
+                          text: 'Sales report $from to $to',
                         ),
                       );
                     },
@@ -1477,6 +1919,227 @@ class _SettingsPageState extends State<SettingsPage> {
             ],
           ),
           const Divider(height: 32),
+          const Text(
+            'Money — opening balances (set once at the start)',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'All openings start at Rs 0 — nothing is invented. These ARE '
+            'the live balances until money moves: set the cash in the '
+            'drawer, the load each company owes you, and each online '
+            'account balance here.',
+            style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+          ),
+          ListTile(
+            title: const Text('Cash in shop now'),
+            trailing: Text(
+              rs(store.cashBalance),
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            onTap: () async {
+              final v = await Ui.moneyPrompt(
+                context,
+                title: 'Cash in shop now',
+                initial: store.cashBalance,
+              );
+              if (v == null) return;
+              store.money['cashBalance'] = v;
+              await store.saveProfile();
+              setState(() {});
+            },
+          ),
+          ListTile(
+            title: const Text('Cash opening (carried from yesterday)'),
+            trailing: Text(
+              rs(store.cashOpening),
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            onTap: () async {
+              final v = await Ui.moneyPrompt(
+                context,
+                title: 'Cash opening',
+                initial: store.cashOpening,
+              );
+              if (v == null) return;
+              store.money['cashOpening'] = v;
+              await store.saveProfile();
+              setState(() {});
+            },
+          ),
+          ...kLoadCompanies.map(
+            (c) => ListTile(
+              title: Text('Load balance — $c'),
+              trailing: Text(
+                rs(store.loadBalance(c)),
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              onTap: () async {
+                final v = await Ui.moneyPrompt(
+                  context,
+                  title: 'Load balance — $c',
+                  initial: store.loadBalance(c),
+                );
+                if (v == null) return;
+                final balances = Map<String, dynamic>.from(
+                  (store.money['loadBalances'] as Map?) ?? {},
+                );
+                balances[c] = v;
+                store.money['loadBalances'] = balances;
+                await store.saveProfile();
+                setState(() {});
+              },
+            ),
+          ),
+          ...store
+              .col('onlineAccounts')
+              .map(
+                (a) => ListTile(
+                  title: Text('Online balance — ${a['name']}'),
+                  trailing: Text(
+                    rs((a['balance'] as num?)?.toDouble() ?? 0),
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  onTap: () async {
+                    final v = await Ui.moneyPrompt(
+                      context,
+                      title: 'Online balance — ${a['name']}',
+                      initial: (a['balance'] as num?)?.toDouble() ?? 0,
+                    );
+                    if (v == null) return;
+                    await store.update('onlineAccounts', a['id'] as String, {
+                      'balance': v,
+                      'opening': v,
+                    });
+                    setState(() {});
+                  },
+                ),
+              ),
+          ListTile(
+            leading: const Icon(Icons.add),
+            title: const Text('Add another online account'),
+            onTap: () async {
+              final name = await Ui.textPrompt(
+                context,
+                title: 'Add online account',
+                label: 'Account name (e.g. Meezan Bank)',
+              );
+              if (name == null || name.isEmpty) return;
+              await store.addOnlineAccount(name);
+              setState(() {});
+            },
+          ),
+          const Divider(height: 32),
+          const Text(
+            'Money — commission packs (quick-fill only)',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const Text(
+            'e.g. Zong 250 → deduct 230, commission 20. The manual daily '
+            'total on the Load screen stays primary — packs only fill the '
+            'form in one tap.',
+            style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+          ),
+          ...((store.money['commissionPacks'] as List?) ?? []).map((p) {
+            final m = Map<String, dynamic>.from(p as Map);
+            return ListTile(
+              title: Text(
+                '${m['company']} ${m['pack']} → deduct ${m['deduct']}, '
+                'commission ${(m['pack'] as num? ?? 0) - (m['deduct'] as num? ?? 0)}',
+              ),
+              trailing: IconButton(
+                icon: const Icon(Icons.delete_outline),
+                onPressed: () async {
+                  final packs = List.of(
+                    (store.money['commissionPacks'] as List?) ?? [],
+                  )..remove(p);
+                  store.money['commissionPacks'] = packs;
+                  await store.saveProfile();
+                  setState(() {});
+                },
+              ),
+            );
+          }),
+          OutlinedButton.icon(
+            onPressed: () async {
+              final company = await showDialog<String>(
+                context: context,
+                builder: (ctx) => SimpleDialog(
+                  title: const Text('Company'),
+                  children: [
+                    for (final c in kLoadCompanies)
+                      SimpleDialogOption(
+                        onPressed: () => Navigator.pop(ctx, c),
+                        child: Text(c),
+                      ),
+                  ],
+                ),
+              );
+              if (company == null) return;
+              final pack = await Ui.moneyPrompt(
+                context,
+                title: 'Pack amount (e.g. 250)',
+              );
+              if (pack == null) return;
+              final deduct = await Ui.moneyPrompt(
+                context,
+                title: 'Deducted per pack (e.g. 230)',
+              );
+              if (deduct == null) return;
+              final packs = List.of(
+                (store.money['commissionPacks'] as List?) ?? [],
+              )..add({'company': company, 'pack': pack, 'deduct': deduct});
+              store.money['commissionPacks'] = packs;
+              await store.saveProfile();
+              setState(() {});
+            },
+            icon: const Icon(Icons.add),
+            label: const Text('Add commission pack'),
+          ),
+          const Divider(height: 32),
+          const Text(
+            'Diagnostics — if the app stops',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'App version 1.1.0+2 (Phase 4). If the app ever shows "has '
+            'stopped", do NOT reinstall the old files — see below.',
+            style: const TextStyle(color: ShopTheme.muted, fontSize: 12),
+          ),
+          const SizedBox(height: 8),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Last error caught by the app: '
+                    '${CrashLog.lastError ?? 'none — the app has not caught an error since it opened.'}',
+                  ),
+                  if (CrashLog.lastErrorAt != null)
+                    Text('At: ${CrashLog.lastErrorAt}'),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'If the app stops on launch (before the logo / Login '
+                    'ever appears), the crash happens before the app can '
+                    'record anything. In that case send back:\n'
+                    '1. The exact dialog text ("has stopped" / "keeps stopping").\n'
+                    '2. Whether the Afzal logo or Login screen ever appeared.\n'
+                    '3. Settings → Apps → Afzal E Services Shop → App info: '
+                    'version number, and Storage (app size).\n'
+                    '4. Which APK file was installed (exact name + size in MB).\n'
+                    'Install ONLY the Phase 4 arm64 APK from the CI run for '
+                    'this build — never the old 189 MB universal APK or any '
+                    '107 MB file.',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const Divider(height: 32),
           const Text('Backup', style: TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 8),
           FilledButton.icon(
@@ -1524,16 +2187,4 @@ class _SettingsPageState extends State<SettingsPage> {
 
 /// The More pages are pushed without the store in scope, so they read it
 /// from the nearest [StoreScope] ancestor (installed by the app shell).
-ShopStore _store(BuildContext context) => StoreScope.of(context).store;
-
-/// Inherited holder for the [ShopStore] so pushed pages can find it.
-class StoreScope extends InheritedWidget {
-  const StoreScope({super.key, required this.store, required super.child});
-  final ShopStore store;
-
-  static StoreScope of(BuildContext context) =>
-      context.dependOnInheritedWidgetOfExactType<StoreScope>()!;
-
-  @override
-  bool updateShouldNotify(StoreScope oldWidget) => store != oldWidget.store;
-}
+ShopStore _store(BuildContext context) => storeOf(context);
