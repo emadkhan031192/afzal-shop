@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
 
+import '../core/firebase_ready.dart';
 import '../core/logic.dart';
 import '../core/theme.dart';
 
@@ -58,10 +59,47 @@ const kPrintTypes = [
 ];
 
 class ShopStore extends ChangeNotifier {
-  ShopStore({required this.demo, this.uid});
+  /// [firebaseReady] comes from `FirebaseReadiness.ready`: true only after
+  /// a successful `Firebase.initializeApp`. When false, NO Firestore call
+  /// is ever made (see [_online]) — the store is in-memory/local only, so
+  /// the app cannot crash with `core/no-app` on Android.
+  ShopStore({required this.demo, this.uid, this.firebaseReady = false});
 
   final bool demo;
   final String? uid;
+  final bool firebaseReady;
+
+  /// True only when this store may touch Firestore at all.
+  bool get _online => !demo && firebaseReady;
+
+  /// Sync state for the AppBar pill. [_everSynced] is set only after a
+  /// real successful Firestore read/write — never faked.
+  bool lastSyncFailed = false;
+  bool _everSynced = false;
+
+  SyncStatus get syncStatus => syncStatusFor(
+    demo: demo,
+    firebaseReady: firebaseReady,
+    everSynced: _everSynced,
+    lastSyncFailed: lastSyncFailed,
+  );
+
+  /// Tap-to-retry from the sync pill: re-attempts a real Firestore read.
+  /// Does nothing while offline/demo. Returns true when sync recovered.
+  Future<bool> retrySync() async {
+    if (!_online) return false;
+    try {
+      await _loadFromFirestore();
+      _everSynced = true;
+      lastSyncFailed = false;
+      notifyListeners();
+      return true;
+    } catch (_) {
+      lastSyncFailed = true;
+      notifyListeners();
+      return false;
+    }
+  }
 
   bool loading = true;
   bool seeded = false;
@@ -99,14 +137,24 @@ class ShopStore extends ChangeNotifier {
   Future<void> init() async {
     loading = true;
     notifyListeners();
-    if (demo) {
+    if (!_online) {
+      // Demo mode, or Firebase never initialised (e.g. web appId on
+      // Android): local data only, never touch Firestore.
       _seedLocal();
     } else {
       try {
         await _loadFromFirestore();
+        _everSynced = true;
+        lastSyncFailed = false;
       } catch (_) {
-        // Offline: Firestore persistent cache serves reads; writes queue.
-        await _loadFromFirestore();
+        // Offline: Firestore persistent cache serves reads; try once more.
+        try {
+          await _loadFromFirestore();
+          _everSynced = true;
+          lastSyncFailed = false;
+        } catch (_) {
+          lastSyncFailed = true;
+        }
       }
       if (services.isEmpty && col('stock').isEmpty) {
         await _seedFirestore();
@@ -145,7 +193,7 @@ class ShopStore extends ChangeNotifier {
   }
 
   Future<void> _saveProfileDoc() async {
-    if (demo) return;
+    if (!_online) return;
     await _profileRef().set({
       'profile': profile,
       'services': services,
@@ -184,11 +232,13 @@ class ShopStore extends ChangeNotifier {
     final row = {'id': id, ...data};
     _cols[coll]!.add(row);
     notifyListeners();
-    if (!demo) {
+    if (_online) {
       try {
         await _ref(coll).doc(id).set(_firestoreSafe(row));
+        _everSynced = true;
       } catch (_) {
         // Queued by the persistent cache; local list already updated.
+        lastSyncFailed = true;
       }
     }
     return id;
@@ -205,20 +255,26 @@ class ShopStore extends ChangeNotifier {
       list[i] = {...list[i], ...patch};
       notifyListeners();
     }
-    if (!demo) {
+    if (_online) {
       try {
         await _ref(coll).doc(id).update(_firestoreSafe(patch));
-      } catch (_) {}
+        _everSynced = true;
+      } catch (_) {
+        lastSyncFailed = true;
+      }
     }
   }
 
   Future<void> remove(String coll, String id) async {
     _cols[coll]!.removeWhere((e) => e['id'] == id);
     notifyListeners();
-    if (!demo) {
+    if (_online) {
       try {
         await _ref(coll).doc(id).delete();
-      } catch (_) {}
+        _everSynced = true;
+      } catch (_) {
+        lastSyncFailed = true;
+      }
     }
   }
 
@@ -249,13 +305,16 @@ class ShopStore extends ChangeNotifier {
       if (sold) list[i]['lastSoldAt'] = DateTime.now().millisecondsSinceEpoch;
       notifyListeners();
     }
-    if (!demo) {
+    if (_online) {
       try {
         await _ref('stock').doc(productId).update({
           'qty': FieldValue.increment(delta),
           if (sold) 'lastSoldAt': DateTime.now().millisecondsSinceEpoch,
         });
-      } catch (_) {}
+        _everSynced = true;
+      } catch (_) {
+        lastSyncFailed = true;
+      }
     }
   }
 
@@ -437,14 +496,16 @@ class ShopStore extends ChangeNotifier {
         final rows = (data[c] as List)
             .map((e) => Map<String, dynamic>.from(e as Map))
             .toList();
-        // Replace local lists; push to Firestore when signed in.
+        // Replace local lists; push to Firestore when signed in + ready.
         _cols[c] = rows;
-        if (!demo) {
+        if (_online) {
           for (final row in rows) {
             final id = row['id'] as String? ?? newId(c);
             try {
               await _ref(c).doc(id).set(_firestoreSafe(row));
-            } catch (_) {}
+            } catch (_) {
+              lastSyncFailed = true;
+            }
           }
         }
       }

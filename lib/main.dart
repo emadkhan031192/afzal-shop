@@ -1,8 +1,8 @@
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'core/firebase_ready.dart';
 import 'core/logic.dart';
 import 'core/theme.dart';
 import 'data/store.dart';
@@ -12,30 +12,66 @@ import 'screens/sell.dart';
 import 'screens/services.dart';
 import 'screens/stock.dart';
 
-/// Firebase project afzal-shop-a49ad — initialised in Dart with
-/// FirebaseOptions (no google-services.json in the repo).
-const _firebaseOptions = FirebaseOptions(
-  apiKey: 'AIzaSyADel5UxuxScycBJ6ezJephQev6NSpgdhk',
-  authDomain: 'afzal-shop-a49ad.firebaseapp.com',
-  projectId: 'afzal-shop-a49ad',
-  storageBucket: 'afzal-shop-a49ad.firebasestorage.app',
-  messagingSenderId: '707734039881',
-  appId: '1:707734039881:web:86451ac01f781624897e98',
-);
-
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Startup safety net: a build/startup failure shows a readable error
+  // screen instead of a white/black screen. No plugin (mobile_scanner,
+  // share_plus, printing) runs before runApp.
+  ErrorWidget.builder = (details) => _StartupErrorApp(
+    message:
+        'Something went wrong while starting the app.\n\n'
+        '${details.exception}',
+  );
+  FlutterError.onError = (details) {
+    FlutterError.dumpErrorToConsole(details);
+    if (kDebugMode) debugPrintStack(stackTrace: details.stack);
+  };
+  // Best-effort Firebase init. On Android this fails (web appId — see
+  // core/firebase_ready.dart) and the app simply runs fully offline.
+  // Never throws: FirebaseReadiness.ready stays false on failure.
+  await FirebaseReadiness.ensureInitialized();
   try {
-    await Firebase.initializeApp(options: _firebaseOptions);
-    // Offline-first: Firestore persistent cache enabled.
-    FirebaseFirestore.instance.settings = const Settings(
-      persistenceEnabled: true,
-    );
-  } catch (_) {
-    // No Firebase (offline / first run without network): the app still
-    // opens in offline demo mode; sign-in is retried from the login page.
+    runApp(const MyApp());
+  } catch (e) {
+    runApp(_StartupErrorApp(message: 'App failed to start.\n\n$e'));
   }
-  runApp(const MyApp());
+}
+
+/// Readable fallback shown when the app cannot start at all.
+class _StartupErrorApp extends StatelessWidget {
+  const _StartupErrorApp({required this.message});
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      home: Scaffold(
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Afzal E Services Shop',
+                  style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  'The app could not start. Please close it and try again. '
+                  'If it keeps happening, tell the shop — no data is lost, '
+                  'everything is stored on this device.',
+                ),
+                const SizedBox(height: 12),
+                Text(message, style: const TextStyle(color: Colors.red)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class MyApp extends StatelessWidget {
@@ -52,11 +88,16 @@ class MyApp extends StatelessWidget {
 }
 
 /// Shows Login when signed out, the shop shell when signed in.
+///
+/// NEVER touches FirebaseAuth while Firebase is not ready — that was the
+/// "app not opening on mobile" crash (core/no-app). When Firebase is not
+/// ready, the login page is shown directly in offline mode.
 class AuthGate extends StatelessWidget {
   const AuthGate({super.key});
 
   @override
   Widget build(BuildContext context) {
+    if (!FirebaseReadiness.ready) return const LoginPage();
     return StreamBuilder<User?>(
       stream: FirebaseAuth.instance.authStateChanges(),
       builder: (ctx, snap) {
@@ -65,9 +106,15 @@ class AuthGate extends StatelessWidget {
             body: Center(child: CircularProgressIndicator()),
           );
         }
-        final user = snap.data;
-        if (user == null) return const LoginPage();
-        return ShopShell(uid: user.uid, email: user.email ?? '');
+        final target = resolveAuthGateTarget(
+          firebaseReady: true,
+          signedIn: snap.data != null,
+        );
+        if (target == AuthGateTarget.shop) {
+          final user = snap.data!;
+          return ShopShell(uid: user.uid, email: user.email ?? '');
+        }
+        return const LoginPage();
       },
     );
   }
@@ -84,12 +131,29 @@ class _LoginPageState extends State<LoginPage> {
   final _email = TextEditingController();
   final _password = TextEditingController();
   String? _error;
+  String? _info;
   bool _busy = false;
+  bool _retrying = false;
+
+  /// Diagnostics line shown on the login page (never shows a secret).
+  String get _firebaseStatus => FirebaseReadiness.ready
+      ? 'Firebase: connected — sign-in will sync to the cloud.'
+      : 'Firebase: not connected — check internet / appId. '
+            'Offline mode works; nothing syncs until you sign in.';
 
   Future<void> _signIn() async {
+    if (!FirebaseReadiness.ready) {
+      setState(
+        () => _error =
+            'Firebase is not connected, so sign-in is unavailable. '
+            'Use "Continue Offline" below, or tap "Retry connection".',
+      );
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
+      _info = null;
     });
     try {
       await FirebaseAuth.instance.signInWithEmailAndPassword(
@@ -105,8 +169,55 @@ class _LoginPageState extends State<LoginPage> {
     }
   }
 
+  Future<void> _forgotPassword() async {
+    final email = _email.text.trim();
+    if (email.isEmpty) {
+      setState(
+        () => _error =
+            'Type your email above first, then tap '
+            '"Forgot password?".',
+      );
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+      _info = null;
+    });
+    try {
+      await FirebaseAuth.instance.sendPasswordResetEmail(email: email);
+      setState(() => _info = 'Reset link sent to $email — check inbox/spam.');
+    } on FirebaseAuthException catch (e) {
+      setState(
+        () => _error = e.message ?? 'Could not send reset link (${e.code}).',
+      );
+    } catch (e) {
+      setState(() => _error = 'Could not send reset link: $e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _retryConnection() async {
+    setState(() {
+      _retrying = true;
+      _error = null;
+      _info = null;
+    });
+    await FirebaseReadiness.ensureInitialized();
+    if (!mounted) return;
+    setState(() {
+      _retrying = false;
+      _info = FirebaseReadiness.ready
+          ? 'Firebase connected — you can sign in now.'
+          : 'Still not connected — check internet, then try again. '
+                'Offline mode still works.';
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    final firebaseReady = FirebaseReadiness.ready;
     return Scaffold(
       body: SafeArea(
         child: ListView(
@@ -136,7 +247,43 @@ class _LoginPageState extends State<LoginPage> {
               textAlign: TextAlign.center,
               style: TextStyle(color: ShopTheme.muted),
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 16),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: firebaseReady
+                    ? ShopTheme.green.withValues(alpha: .12)
+                    : ShopTheme.orange.withValues(alpha: .12),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    firebaseReady ? Icons.cloud_done : Icons.cloud_off,
+                    color: firebaseReady ? ShopTheme.green : ShopTheme.orange,
+                    size: 18,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _firebaseStatus,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (!firebaseReady)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: OutlinedButton.icon(
+                  onPressed: _retrying ? null : _retryConnection,
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: Text(_retrying ? 'Retrying…' : 'Retry connection'),
+                ),
+              ),
+            const SizedBox(height: 16),
             TextField(
               controller: _email,
               keyboardType: TextInputType.emailAddress,
@@ -154,9 +301,17 @@ class _LoginPageState extends State<LoginPage> {
                 padding: const EdgeInsets.only(top: 12),
                 child: Text(_error!, style: const TextStyle(color: Colors.red)),
               ),
+            if (_info != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: Text(
+                  _info!,
+                  style: const TextStyle(color: ShopTheme.green),
+                ),
+              ),
             const SizedBox(height: 16),
             FilledButton(
-              onPressed: _busy ? null : _signIn,
+              onPressed: _busy || !firebaseReady ? null : _signIn,
               child: _busy
                   ? const SizedBox(
                       height: 18,
@@ -164,6 +319,22 @@ class _LoginPageState extends State<LoginPage> {
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Text('Sign in'),
+            ),
+            if (!firebaseReady)
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text(
+                  'Sign-in is disabled while Firebase is not connected.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+                ),
+              ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: _busy || !firebaseReady ? null : _forgotPassword,
+                child: const Text('Forgot password?'),
+              ),
             ),
             const SizedBox(height: 8),
             const Text(
@@ -173,7 +344,7 @@ class _LoginPageState extends State<LoginPage> {
               style: TextStyle(color: ShopTheme.muted, fontSize: 12),
             ),
             const Divider(height: 32),
-            OutlinedButton(
+            FilledButton(
               onPressed: () {
                 Navigator.push(
                   context,
@@ -182,10 +353,11 @@ class _LoginPageState extends State<LoginPage> {
                   ),
                 );
               },
-              child: const Text('Continue in offline demo mode'),
+              child: const Text('Continue Offline'),
             ),
+            const SizedBox(height: 8),
             const Text(
-              'Demo mode stores data only on this device — nothing syncs '
+              'Offline mode stores data only on this device — nothing syncs '
               'to Firebase. Sign in above to use the real shop.',
               textAlign: TextAlign.center,
               style: TextStyle(color: ShopTheme.muted, fontSize: 12),
@@ -210,7 +382,64 @@ class ShopShell extends StatefulWidget {
 
 class _ShopShellState extends State<ShopShell> {
   int _tab = 0;
-  late final ShopStore _store = ShopStore(demo: widget.demo, uid: widget.uid);
+  late final ShopStore _store = ShopStore(
+    demo: widget.demo,
+    uid: widget.uid,
+    firebaseReady: FirebaseReadiness.ready,
+  );
+  bool _syncRetrying = false;
+
+  /// Honest sync-status pill: Synced (green) only after a real Firestore
+  /// read/write, Offline (orange) in demo / Firebase-not-ready mode,
+  /// Failed (red) after a sync error. Tap retries a real Firestore read.
+  Widget _syncPill() {
+    final status = _store.syncStatus;
+    final (label, color, icon) = switch (status) {
+      SyncStatus.synced => ('Synced', ShopTheme.green, Icons.cloud_done),
+      SyncStatus.offline => ('Offline', ShopTheme.orange, Icons.cloud_off),
+      SyncStatus.failed => ('Sync failed', Colors.red, Icons.cloud_off),
+    };
+    return Padding(
+      padding: const EdgeInsets.only(right: 4),
+      child: InkWell(
+        onTap: _syncRetrying
+            ? null
+            : () async {
+                setState(() => _syncRetrying = true);
+                final ok = await _store.retrySync();
+                if (!mounted) return;
+                setState(() => _syncRetrying = false);
+                Ui.snack(
+                  context,
+                  ok
+                      ? 'Sync recovered — data is up to date.'
+                      : 'Still offline — nothing syncs yet. Data stays '
+                            'on this device.',
+                );
+              },
+        borderRadius: BorderRadius.circular(16),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: .25),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: color),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 14, color: Colors.white),
+              const SizedBox(width: 4),
+              Text(
+                _syncRetrying ? 'Retrying…' : label,
+                style: const TextStyle(fontSize: 11, color: Colors.white),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   @override
   void initState() {
@@ -246,6 +475,7 @@ class _ShopShellState extends State<ShopShell> {
               ],
             ),
             actions: [
+              _syncPill(),
               IconButton(
                 icon: const Icon(Icons.more_horiz),
                 tooltip: 'More — Customers, Cash, Reports, Settings',
@@ -259,7 +489,11 @@ class _ShopShellState extends State<ShopShell> {
                   icon: const Icon(Icons.logout),
                   tooltip: 'Sign out',
                   onPressed: () async {
-                    await FirebaseAuth.instance.signOut();
+                    // Guarded: only signed-in (Firebase-ready) shells show
+                    // this button, but never touch FirebaseAuth when not ready.
+                    if (FirebaseReadiness.ready) {
+                      await FirebaseAuth.instance.signOut();
+                    }
                   },
                 ),
             ],

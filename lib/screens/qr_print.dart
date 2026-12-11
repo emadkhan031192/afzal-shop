@@ -10,15 +10,24 @@ import '../qr_printing.dart';
 
 /// COMPLETE QR PRINTING SYSTEM.
 ///
-/// * Per product: print one product's label with copies 1 / 2 / 5 / 10.
+/// * Per product: print one product's label with copies 1 / 2 / 5 / 10 / 20
+///   (quick chips) plus a custom number box and +/- per item.
 /// * Whole category: pick a category and print all its labels in one go.
 /// * Print ALL: one button for every product in stock.
+/// * Manual labels: Code / Name / Sell Price / Copies — Add to Print Queue.
+///   For products not in stock, services, price changes, damaged-label
+///   reprints. Manual labels mix with stock labels on the same A4 pages.
+/// * Custom QR: type any text / link / WhatsApp number / Google Maps link
+///   and generate a customer-facing QR; one ready-made Shop QR opens
+///   WhatsApp to 03161185662 (wa.me/923161185662).
+/// * Per label: QR Code, Barcode (Code128), or Both (QR + barcode).
+/// * Label toggles: Show Price / Show Code / Show Shop Name / Cut Border.
 /// * A4 layouts: Small 40/page (5×8), Medium 24/page (3×8, default),
 ///   Large 12/page (3×4). Live preview of the A4 pages with page count
 ///   (e.g. "42 products = 2 pages at 24/page") before printing.
 /// * Each label: QR (AES-#### code), name, code, sell price Rs, shop name.
 /// * Output: a real multi-page A4 PDF (`pdf` + `printing`) with Share PDF
-///   and Print buttons, plus an optional cut-guides/borders toggle.
+///   and Print buttons.
 class QrPrintPage extends StatefulWidget {
   const QrPrintPage({super.key, required this.store});
   final ShopStore store;
@@ -32,11 +41,32 @@ class _QrPrintPageState extends State<QrPrintPage> {
   String _cat = 'All';
   QrLabelLayout _layout = QrLabelLayout.medium;
   bool _cutGuides = true;
+  bool _showPrice = true;
+  bool _showCode = true;
+  bool _showShopName = true;
   final Set<String> _selected = {};
   final Map<String, int> _copies = {};
+  final Map<String, LabelCodeKind> _kinds = {};
+  final List<QrLabelItem> _manual = [];
   bool _busy = false;
 
+  // Manual label form.
+  final _mCode = TextEditingController();
+  final _mName = TextEditingController();
+  final _mPrice = TextEditingController();
+  final _mCopies = TextEditingController(text: '1');
+
+  // Custom QR form.
+  final _customText = TextEditingController();
+
   ShopStore get store => widget.store;
+
+  QrLabelOptions get _options => QrLabelOptions(
+    showPrice: _showPrice,
+    showCode: _showCode,
+    showShopName: _showShopName,
+    cutGuides: _cutGuides,
+  );
 
   List<Map<String, dynamic>> get _filtered {
     return store.col('stock').where((p) {
@@ -68,17 +98,30 @@ class _QrPrintPageState extends State<QrPrintPage> {
             code: p['code'] as String? ?? '',
             sellPrice: (p['sell'] as num?)?.toDouble() ?? 0,
             copies: _copies[p['id'] as String] ?? 1,
+            codeKind: _kinds[p['id'] as String] ?? LabelCodeKind.qr,
           ),
         )
         .toList();
   }
 
-  int get _totalLabels => totalLabelCopies(_selectedItems);
-  int get _pages => qrPagesNeeded(_selectedItems, _layout);
+  /// Stock labels + manual labels, mixed on the same A4 pages.
+  List<QrLabelItem> get _allItems => [..._selectedItems, ..._manual];
+
+  int get _totalLabels => totalLabelCopies(_allItems);
+  int get _pages => qrPagesNeeded(_allItems, _layout);
 
   String get _summary {
-    if (_selected.isEmpty) return 'Nothing selected — pick products below.';
-    return '${_selected.length} product${_selected.length == 1 ? '' : 's'} · '
+    if (_allItems.isEmpty) {
+      return 'Nothing selected — pick products below or add a manual label.';
+    }
+    final stockN = _selected.length;
+    final manualN = _manual.length;
+    final parts = <String>[];
+    if (stockN > 0) parts.add('$stockN product${stockN == 1 ? '' : 's'}');
+    if (manualN > 0) {
+      parts.add('$manualN manual label${manualN == 1 ? '' : 's'}');
+    }
+    return '${parts.join(' + ')} · '
         '$_totalLabels label${_totalLabels == 1 ? '' : 's'} = '
         '$_pages page${_pages == 1 ? '' : 's'} at '
         '${_layout.labelsPerPage}/page';
@@ -103,8 +146,67 @@ class _QrPrintPageState extends State<QrPrintPage> {
     );
   }
 
+  /// Quick copies: set the same copies for every selected stock product.
+  void _setCopiesForSelected(int n) {
+    setState(() {
+      for (final id in _selected) {
+        _copies[id] = n;
+      }
+    });
+  }
+
+  void _addManualLabel() {
+    final code = _mCode.text.trim();
+    final name = _mName.text.trim();
+    final price = double.tryParse(_mPrice.text.trim()) ?? 0;
+    final copies = int.tryParse(_mCopies.text.trim()) ?? 1;
+    if (name.isEmpty) {
+      Ui.snack(context, 'Type a name for the manual label first.');
+      return;
+    }
+    if (code.isEmpty) {
+      Ui.snack(context, 'Type a code (e.g. AES-1001) for the manual label.');
+      return;
+    }
+    setState(() {
+      _manual.add(
+        QrLabelItem(
+          name: name,
+          code: code,
+          sellPrice: price,
+          copies: copies.clamp(1, 999),
+        ),
+      );
+      _mCode.clear();
+      _mName.clear();
+      _mPrice.clear();
+      _mCopies.text = '1';
+    });
+    Ui.snack(context, 'Manual label added to the print queue.');
+  }
+
+  void _addCustomQrToQueue() {
+    final text = _customText.text.trim();
+    if (text.isEmpty) {
+      Ui.snack(context, 'Type some text or a link first.');
+      return;
+    }
+    setState(() {
+      _manual.add(
+        QrLabelItem(
+          name: 'Afzal E Services',
+          code: 'Custom QR',
+          sellPrice: 0,
+          copies: 1,
+          qrData: text,
+        ),
+      );
+    });
+    Ui.snack(context, 'Custom QR added to the print queue.');
+  }
+
   Future<void> _print({List<QrLabelItem>? only}) async {
-    final items = only ?? _selectedItems;
+    final items = only ?? _allItems;
     if (items.isEmpty) {
       Ui.snack(context, 'Select at least one product first — no blank PDF.');
       return;
@@ -114,11 +216,11 @@ class _QrPrintPageState extends State<QrPrintPage> {
       final pdf = await buildQrLabelsPdf(
         items: items,
         layout: _layout,
-        cutGuides: _cutGuides,
+        options: _options,
         shopName: (store.profile['name'] as String?) ?? 'Afzal E Services',
       );
       if (pdf == null) {
-        Ui.snack(context, 'Nothing to print.');
+        if (mounted) Ui.snack(context, 'Nothing to print.');
         return;
       }
       await Printing.layoutPdf(onLayout: (_) async => pdf);
@@ -130,7 +232,7 @@ class _QrPrintPageState extends State<QrPrintPage> {
   }
 
   Future<void> _sharePdf() async {
-    final items = _selectedItems;
+    final items = _allItems;
     if (items.isEmpty) {
       Ui.snack(context, 'Select at least one product first — no blank PDF.');
       return;
@@ -140,7 +242,7 @@ class _QrPrintPageState extends State<QrPrintPage> {
       final pdf = await buildQrLabelsPdf(
         items: items,
         layout: _layout,
-        cutGuides: _cutGuides,
+        options: _options,
         shopName: (store.profile['name'] as String?) ?? 'Afzal E Services',
       );
       if (pdf == null) return;
@@ -164,9 +266,19 @@ class _QrPrintPageState extends State<QrPrintPage> {
   }
 
   @override
+  void dispose() {
+    _mCode.dispose();
+    _mName.dispose();
+    _mPrice.dispose();
+    _mCopies.dispose();
+    _customText.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final products = _filtered;
-    final previewLabels = expandLabelCopies(_selectedItems)
+    final previewLabels = expandLabelCopies(_allItems)
         .take(_layout.labelsPerPage)
         .toList();
     return Scaffold(
@@ -195,6 +307,22 @@ class _QrPrintPageState extends State<QrPrintPage> {
                   ),
               ],
             ),
+          ),
+          // --- label toggles (applied to every label in the queue) ---
+          SwitchListTile(
+            title: const Text('Show price on labels'),
+            value: _showPrice,
+            onChanged: (v) => setState(() => _showPrice = v),
+          ),
+          SwitchListTile(
+            title: const Text('Show code on labels'),
+            value: _showCode,
+            onChanged: (v) => setState(() => _showCode = v),
+          ),
+          SwitchListTile(
+            title: const Text('Show shop name on labels'),
+            value: _showShopName,
+            onChanged: (v) => setState(() => _showShopName = v),
           ),
           SwitchListTile(
             title: const Text('Cut guides / borders'),
@@ -259,7 +387,7 @@ class _QrPrintPageState extends State<QrPrintPage> {
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
                                 QrImageView(
-                                  data: item.code,
+                                  data: item.qrData,
                                   size: _layout == QrLabelLayout.large
                                       ? 52
                                       : 30,
@@ -276,10 +404,15 @@ class _QrPrintPageState extends State<QrPrintPage> {
                                   ),
                                   textAlign: TextAlign.center,
                                 ),
-                                Text(
-                                  '${item.code} · ${rs(item.sellPrice)}',
-                                  style: const TextStyle(fontSize: 6),
-                                ),
+                                if (_showCode || _showPrice)
+                                  Text(
+                                    [
+                                      if (_showCode) item.code,
+                                      if (_showPrice && item.sellPrice > 0)
+                                        rs(item.sellPrice),
+                                    ].join(' · '),
+                                    style: const TextStyle(fontSize: 6),
+                                  ),
                               ],
                             ),
                           );
@@ -292,7 +425,8 @@ class _QrPrintPageState extends State<QrPrintPage> {
             )
           else
             Ui.empty(
-              'No labels yet — select products below. Empty selection never produces a blank PDF.',
+              'No labels yet — select products below or add a manual label. '
+              'Empty selection never produces a blank PDF.',
             ),
           // --- actions ---
           Padding(
@@ -301,7 +435,7 @@ class _QrPrintPageState extends State<QrPrintPage> {
               children: [
                 Expanded(
                   child: FilledButton.icon(
-                    onPressed: _busy || _selected.isEmpty
+                    onPressed: _busy || _allItems.isEmpty
                         ? null
                         : () => _print(),
                     icon: const Icon(Icons.print),
@@ -311,7 +445,7 @@ class _QrPrintPageState extends State<QrPrintPage> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: OutlinedButton.icon(
-                    onPressed: _busy || _selected.isEmpty ? null : _sharePdf,
+                    onPressed: _busy || _allItems.isEmpty ? null : _sharePdf,
                     icon: const Icon(Icons.share),
                     label: const Text('Share PDF'),
                   ),
@@ -330,6 +464,224 @@ class _QrPrintPageState extends State<QrPrintPage> {
                     },
               icon: const Icon(Icons.print),
               label: const Text('Print ALL products'),
+            ),
+          ),
+          const Divider(),
+          // --- manual label form ---
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
+            child: Text(
+              'Manual label — not in stock? Type it here',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+          ),
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16),
+            child: Text(
+              'For products not in stock, services, price changes, or '
+              'damaged-label reprints. Manual labels print on the same A4 '
+              'pages as stock labels.',
+              style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _mCode,
+                        decoration: Ui.dec(
+                          'Code',
+                          hint: 'e.g. AES-1001 (or type/scan manually)',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: _mName,
+                        decoration: Ui.dec('Name'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _mPrice,
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        decoration: Ui.dec('Sell Price Rs'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: _mCopies,
+                        keyboardType: TextInputType.number,
+                        decoration: Ui.dec('Copies'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _addManualLabel,
+                    icon: const Icon(Icons.add),
+                    label: const Text('Add to Print Queue'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (_manual.isNotEmpty)
+            ..._manual.asMap().entries.map((e) {
+              final i = e.key;
+              final item = e.value;
+              return ListTile(
+                leading: QrImageView(data: item.qrData, size: 36),
+                title: Text(item.name),
+                subtitle: Text(
+                  '${item.code} · ${item.sellPrice > 0 ? rs(item.sellPrice) : 'no price'} · ${item.codeKind.label}',
+                ),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _CopiesEditor(
+                      value: item.copies,
+                      onChanged: (n) => setState(() {
+                        _manual[i] = QrLabelItem(
+                          name: item.name,
+                          code: item.code,
+                          sellPrice: item.sellPrice,
+                          copies: n,
+                          qrData: item.qrData,
+                          codeKind: item.codeKind,
+                        );
+                      }),
+                    ),
+                    DropdownButton<LabelCodeKind>(
+                      value: item.codeKind,
+                      items: [
+                        for (final k in LabelCodeKind.values)
+                          DropdownMenuItem(value: k, child: Text(k.shortLabel)),
+                      ],
+                      onChanged: (v) => setState(() {
+                        if (v == null) return;
+                        _manual[i] = QrLabelItem(
+                          name: item.name,
+                          code: item.code,
+                          sellPrice: item.sellPrice,
+                          copies: item.copies,
+                          qrData: item.qrData,
+                          codeKind: v,
+                        );
+                      }),
+                    ),
+                    IconButton(
+                      tooltip: 'Remove from queue',
+                      icon: const Icon(Icons.delete_outline),
+                      onPressed: () => setState(() => _manual.removeAt(i)),
+                    ),
+                  ],
+                ),
+              );
+            }),
+          const Divider(),
+          // --- custom QR ---
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
+            child: Text(
+              'Custom QR — any text, link or number',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+          ),
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16),
+            child: Text(
+              'Customer-facing QR, not stock: a WhatsApp number, Google '
+              'Maps link, payment link, or any text.',
+              style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: _customText,
+                  decoration: Ui.dec(
+                    'Text / link / WhatsApp number',
+                    hint: 'e.g. https://wa.me/923161185662',
+                  ),
+                  onChanged: (_) => setState(() {}),
+                ),
+                if (_customText.text.trim().isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Center(
+                    child: QrImageView(
+                      data: _customText.text.trim(),
+                      size: 160,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: _busy ? null : _addCustomQrToQueue,
+                          icon: const Icon(Icons.add),
+                          label: const Text('Add to print queue'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: _busy
+                              ? null
+                              : () => _print(
+                                  only: [
+                                    QrLabelItem(
+                                      name: 'Afzal E Services',
+                                      code: 'Custom QR',
+                                      sellPrice: 0,
+                                      qrData: _customText.text.trim(),
+                                    ),
+                                  ],
+                                ),
+                          icon: const Icon(Icons.print),
+                          label: const Text('Print this QR'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: () {
+                      setState(() => _customText.text = kShopWhatsAppQr);
+                      _addCustomQrToQueue();
+                    },
+                    icon: const Icon(Icons.qr_code),
+                    label: const Text('Shop QR — WhatsApp 03161185662'),
+                  ),
+                ),
+                const Text(
+                  'The Shop QR opens WhatsApp to the shop number.',
+                  style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+                ),
+              ],
             ),
           ),
           const Divider(),
@@ -380,6 +732,30 @@ class _QrPrintPageState extends State<QrPrintPage> {
               ],
             ),
           ),
+          if (_selected.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Copies for all selected:',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 4),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      for (final n in [1, 2, 5, 10, 20])
+                        ActionChip(
+                          label: Text('×$n'),
+                          onPressed: () => _setCopiesForSelected(n),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
           if (products.isEmpty)
             Ui.empty('No products match.')
           else
@@ -387,6 +763,7 @@ class _QrPrintPageState extends State<QrPrintPage> {
               final id = p['id'] as String;
               final checked = _selected.contains(id);
               final copies = _copies[id] ?? 1;
+              final kind = _kinds[id] ?? LabelCodeKind.qr;
               return CheckboxListTile(
                 value: checked,
                 title: Text(p['name'] as String? ?? ''),
@@ -396,16 +773,19 @@ class _QrPrintPageState extends State<QrPrintPage> {
                 secondary: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    // Per-product copies: 1 / 2 / 5 / 10
-                    DropdownButton<int>(
+                    _CopiesEditor(
                       value: copies,
-                      items: const [
-                        DropdownMenuItem(value: 1, child: Text('×1')),
-                        DropdownMenuItem(value: 2, child: Text('×2')),
-                        DropdownMenuItem(value: 5, child: Text('×5')),
-                        DropdownMenuItem(value: 10, child: Text('×10')),
+                      onChanged: (n) => setState(() => _copies[id] = n),
+                    ),
+                    DropdownButton<LabelCodeKind>(
+                      value: kind,
+                      items: [
+                        for (final k in LabelCodeKind.values)
+                          DropdownMenuItem(value: k, child: Text(k.shortLabel)),
                       ],
-                      onChanged: (v) => setState(() => _copies[id] = v ?? 1),
+                      onChanged: (v) => setState(() {
+                        if (v != null) _kinds[id] = v;
+                      }),
                     ),
                     IconButton(
                       tooltip: 'Print this product only',
@@ -417,6 +797,7 @@ class _QrPrintPageState extends State<QrPrintPage> {
                             code: p['code'] as String? ?? '',
                             sellPrice: (p['sell'] as num?)?.toDouble() ?? 0,
                             copies: copies,
+                            codeKind: kind,
                           ),
                         ],
                       ),
@@ -434,6 +815,86 @@ class _QrPrintPageState extends State<QrPrintPage> {
             }),
         ],
       ),
+    );
+  }
+}
+
+/// Copies editor: [-] [number box] [+]. Number box accepts any custom
+/// count; +/- step by 1 (min 1, max 999).
+class _CopiesEditor extends StatefulWidget {
+  const _CopiesEditor({required this.value, required this.onChanged});
+  final int value;
+  final ValueChanged<int> onChanged;
+
+  @override
+  State<_CopiesEditor> createState() => _CopiesEditorState();
+}
+
+class _CopiesEditorState extends State<_CopiesEditor> {
+  late final TextEditingController _c = TextEditingController(
+    text: widget.value.toString(),
+  );
+
+  @override
+  void didUpdateWidget(covariant _CopiesEditor old) {
+    super.didUpdateWidget(old);
+    if (old.value != widget.value && _c.text != widget.value.toString()) {
+      _c.text = widget.value.toString();
+    }
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  void _submit(String v) {
+    final n = int.tryParse(v);
+    if (n != null) {
+      widget.onChanged(n.clamp(1, 999));
+    } else {
+      _c.text = widget.value.toString();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          tooltip: 'One fewer copy',
+          icon: const Icon(Icons.remove, size: 18),
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+          onPressed: widget.value > 1
+              ? () => widget.onChanged(widget.value - 1)
+              : null,
+        ),
+        SizedBox(
+          width: 44,
+          child: TextField(
+            controller: _c,
+            keyboardType: TextInputType.number,
+            textAlign: TextAlign.center,
+            decoration: const InputDecoration(
+              contentPadding: EdgeInsets.symmetric(vertical: 4),
+              isDense: true,
+            ),
+            onSubmitted: _submit,
+          ),
+        ),
+        IconButton(
+          tooltip: 'One more copy',
+          icon: const Icon(Icons.add, size: 18),
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+          onPressed: widget.value < 999
+              ? () => widget.onChanged(widget.value + 1)
+              : null,
+        ),
+      ],
     );
   }
 }

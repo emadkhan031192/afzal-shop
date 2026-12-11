@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:printing/printing.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 
 import '../core/logic.dart';
 import '../core/theme.dart';
 import '../data/store.dart';
+import '../qr_printing.dart';
 import 'qr_print.dart';
 import 'sell.dart';
 
@@ -193,6 +196,60 @@ class _StockScreenState extends State<StockScreen> {
     );
   }
 
+  /// Assign the next AES-#### code to a product that has none.
+  Future<void> _generateCode(Map<String, dynamic> p) async {
+    final code = qrCodeFor(
+      nextQrNumber(store.col('stock').map((e) => (e['code'] as String?) ?? '')),
+    );
+    await store.update('stock', p['id'] as String, {'code': code});
+    if (mounted) Ui.snack(context, 'QR code $code assigned to ${p['name']}.');
+  }
+
+  /// Enlarge a product's QR and print just that label.
+  Future<void> _showQrDialog(Map<String, dynamic> p) async {
+    final code = (p['code'] as String?) ?? '';
+    final name = (p['name'] as String?) ?? '';
+    final sell = (p['sell'] as num?)?.toDouble() ?? 0;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(name),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            QrImageView(data: code, size: 220),
+            const SizedBox(height: 8),
+            Text(
+              '$code · ${rs(sell)}',
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Close'),
+          ),
+          FilledButton.icon(
+            onPressed: () async {
+              Navigator.pop(ctx);
+              final pdf = await buildQrLabelsPdf(
+                items: [QrLabelItem(name: name, code: code, sellPrice: sell)],
+                layout: QrLabelLayout.large,
+                shopName:
+                    (store.profile['name'] as String?) ?? 'Afzal E Services',
+              );
+              if (pdf == null) return;
+              await Printing.layoutPdf(onLayout: (_) async => pdf);
+            },
+            icon: const Icon(Icons.print),
+            label: const Text('Print this label'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     var list = store.col('stock').where((p) {
@@ -268,19 +325,26 @@ class _StockScreenState extends State<StockScreen> {
                       final p = list[i];
                       final qty = (p['qty'] as num?)?.toInt() ?? 0;
                       final dead = store.deadStock().contains(p);
+                      final code = (p['code'] as String?) ?? '';
                       return ListTile(
-                        leading: CircleAvatar(
-                          backgroundColor: isLowStock(qty)
-                              ? ShopTheme.orange
-                              : ShopTheme.green,
-                          child: Text(
-                            qty.toString(),
-                            style: const TextStyle(color: Colors.white),
-                          ),
-                        ),
+                        leading: code.isEmpty
+                            ? IconButton(
+                                tooltip: 'Generate QR code',
+                                icon: const Icon(
+                                  Icons.qr_code,
+                                  color: ShopTheme.orange,
+                                ),
+                                onPressed: () => _generateCode(p),
+                              )
+                            : InkWell(
+                                onTap: () => _showQrDialog(p),
+                                borderRadius: BorderRadius.circular(8),
+                                child: QrImageView(data: code, size: 44),
+                              ),
                         title: Text(p['name'] as String? ?? ''),
                         subtitle: Text(
-                          '${p['code'] ?? ''} · ${p['category'] ?? ''} · '
+                          '${code.isEmpty ? 'No QR code — tap the icon to generate one' : code} · ${p['category'] ?? ''} · '
+                          'Qty $qty · '
                           'Buy ${rs((p['buy'] as num?)?.toDouble() ?? 0)} · '
                           'Sell ${rs((p['sell'] as num?)?.toDouble() ?? 0)}'
                           '${(p['imei'] as String?)?.isNotEmpty == true ? ' · IMEI ${p['imei']}' : ''}',

@@ -163,18 +163,73 @@ String rs(double amount) {
 // ---------------------------------------------------------------------------
 
 /// One label on an A4 sheet: which product, and how many copies of it.
+///
+/// [qrData] is what the QR code encodes — defaults to [code] for stock
+/// labels; custom labels (e.g. the shop WhatsApp QR) set it to a link.
+/// [codeKind] picks QR Code, Barcode (Code128), or Both on the label.
 class QrLabelItem {
   final String name;
-  final String code; // AES-#### product code
+  final String code; // AES-#### product code (or a short label for custom)
   final double sellPrice;
   final int copies;
+  final String qrData;
+  final LabelCodeKind codeKind;
   const QrLabelItem({
     required this.name,
     required this.code,
     required this.sellPrice,
     this.copies = 1,
-  });
+    String? qrData,
+    this.codeKind = LabelCodeKind.qr,
+  }) : qrData = qrData ?? code;
 }
+
+/// What the code on a label looks like: QR, Code128 barcode, or both.
+enum LabelCodeKind { qr, barcode, both }
+
+extension LabelCodeKindInfo on LabelCodeKind {
+  String get label => switch (this) {
+    LabelCodeKind.qr => 'QR Code',
+    LabelCodeKind.barcode => 'Barcode (Code128)',
+    LabelCodeKind.both => 'Both (QR + Barcode)',
+  };
+
+  /// Short label for the per-row dropdown on narrow screens.
+  String get shortLabel => switch (this) {
+    LabelCodeKind.qr => 'QR',
+    LabelCodeKind.barcode => 'Barcode',
+    LabelCodeKind.both => 'Both',
+  };
+}
+
+/// Toggles applied to every label in the print queue.
+class QrLabelOptions {
+  final bool showPrice;
+  final bool showCode;
+  final bool showShopName;
+  final bool cutGuides;
+  const QrLabelOptions({
+    this.showPrice = true,
+    this.showCode = true,
+    this.showShopName = true,
+    this.cutGuides = true,
+  });
+
+  QrLabelOptions copyWith({
+    bool? showPrice,
+    bool? showCode,
+    bool? showShopName,
+    bool? cutGuides,
+  }) => QrLabelOptions(
+    showPrice: showPrice ?? this.showPrice,
+    showCode: showCode ?? this.showCode,
+    showShopName: showShopName ?? this.showShopName,
+    cutGuides: cutGuides ?? this.cutGuides,
+  );
+}
+
+/// Ready-made shop QR: opens WhatsApp to the shop number 03161185662.
+const kShopWhatsAppQr = 'https://wa.me/923161185662';
 
 /// A4 label layouts. Labels are merged onto A4 pages — never one label
 /// per page.
@@ -226,6 +281,8 @@ List<QrLabelItem> expandLabelCopies(Iterable<QrLabelItem> items) {
           code: item.code,
           sellPrice: item.sellPrice,
           copies: 1,
+          qrData: item.qrData,
+          codeKind: item.codeKind,
         ),
       );
     }
@@ -236,8 +293,17 @@ List<QrLabelItem> expandLabelCopies(Iterable<QrLabelItem> items) {
 /// The exact text lines printed on one label. Kept as a pure function so
 /// tests can assert a label contains name + code + price without parsing
 /// PDF bytes. Every label carries: QR data (= product code), product name,
-/// product code, sell price in Rs, and the shop name.
+/// product code, sell price in Rs, and the shop name — each line honouring
+/// [options] (a label with sell price 0, e.g. the shop WhatsApp QR, prints
+/// no price line).
 List<String> qrLabelLines(
   QrLabelItem item, {
   String shopName = 'Afzal E Services',
-}) => [item.name, item.code, rs(item.sellPrice), shopName];
+  QrLabelOptions options = const QrLabelOptions(),
+}) {
+  final lines = <String>[item.name];
+  if (options.showCode) lines.add(item.code);
+  if (options.showPrice && item.sellPrice > 0) lines.add(rs(item.sellPrice));
+  if (options.showShopName) lines.add(shopName);
+  return lines;
+}

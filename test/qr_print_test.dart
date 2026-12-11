@@ -85,6 +85,101 @@ void main() {
     });
   });
 
+  group('manual labels mix with stock labels', () {
+    test('a manual label with 5 copies counts as 5 labels', () {
+      const manual = QrLabelItem(
+        name: 'Service — CV Design',
+        code: 'AES-9001',
+        sellPrice: 500,
+        copies: 5,
+      );
+      expect(totalLabelCopies([manual]), 5);
+      // 20 stock products + 1 manual label x5 = 25 labels = 2 pages at 24.
+      final mixed = [...products(20), manual];
+      expect(totalLabelCopies(mixed), 25);
+      expect(qrPagesNeeded(mixed, QrLabelLayout.medium), 2);
+    });
+
+    test('42 stock products + a 5-copy manual label = 47 labels, 2 pages', () {
+      const manual = QrLabelItem(
+        name: 'Reprint — damaged label',
+        code: 'AES-1001',
+        sellPrice: 250,
+        copies: 5,
+      );
+      final mixed = [...products(42), manual];
+      expect(totalLabelCopies(mixed), 47);
+      expect(qrPagesNeeded(mixed, QrLabelLayout.medium), 2);
+      expect(qrPagesNeeded(mixed, QrLabelLayout.small), 2);
+      expect(qrPagesNeeded(mixed, QrLabelLayout.large), 4);
+    });
+
+    test('custom QR label carries its own qrData, not the code', () {
+      const custom = QrLabelItem(
+        name: 'Afzal E Services',
+        code: 'Custom QR',
+        sellPrice: 0,
+        qrData: kShopWhatsAppQr,
+      );
+      expect(custom.qrData, 'https://wa.me/923161185662');
+      expect(custom.code, 'Custom QR');
+      // Shop WhatsApp QR constant points at 03161185662.
+      expect(kShopWhatsAppQr, contains('923161185662'));
+    });
+  });
+
+  group('label code kinds', () {
+    test('barcode and both kinds keep the same page count', () {
+      const items = [
+        QrLabelItem(
+          name: 'A',
+          code: 'AES-1001',
+          sellPrice: 100,
+          codeKind: LabelCodeKind.barcode,
+        ),
+        QrLabelItem(
+          name: 'B',
+          code: 'AES-1002',
+          sellPrice: 200,
+          codeKind: LabelCodeKind.both,
+        ),
+      ];
+      expect(totalLabelCopies(items), 2);
+      expect(qrPagesNeeded(items, QrLabelLayout.large), 1);
+    });
+
+    test('label lines honour the toggles', () {
+      const item = QrLabelItem(
+        name: 'USB Cable',
+        code: 'AES-1001',
+        sellPrice: 250,
+      );
+      expect(
+        qrLabelLines(item, options: const QrLabelOptions(showPrice: false)),
+        ['USB Cable', 'AES-1001', 'Afzal E Services'],
+      );
+      expect(
+        qrLabelLines(
+          item,
+          options: const QrLabelOptions(showCode: false, showShopName: false),
+        ),
+        ['USB Cable', 'Rs 250'],
+      );
+      // A zero-price custom label prints no price line.
+      const custom = QrLabelItem(
+        name: 'Afzal E Services',
+        code: 'Custom QR',
+        sellPrice: 0,
+        qrData: kShopWhatsAppQr,
+      );
+      expect(qrLabelLines(custom), [
+        'Afzal E Services',
+        'Custom QR',
+        'Afzal E Services',
+      ]);
+    });
+  });
+
   group('PDF generation', () {
     test('42 products produce a non-empty multi-page A4 PDF', () async {
       final pdf = await buildQrLabelsPdf(
@@ -101,6 +196,59 @@ void main() {
         layout: QrLabelLayout.medium,
       );
       expect(pdf, isNull);
+    });
+
+    test('barcode and both labels produce a PDF', () async {
+      final pdf = await buildQrLabelsPdf(
+        items: const [
+          QrLabelItem(
+            name: 'Barcode item',
+            code: 'AES-1001',
+            sellPrice: 100,
+            codeKind: LabelCodeKind.barcode,
+          ),
+          QrLabelItem(
+            name: 'Both item',
+            code: 'AES-1002',
+            sellPrice: 200,
+            codeKind: LabelCodeKind.both,
+          ),
+        ],
+        layout: QrLabelLayout.large,
+      );
+      expect(pdf, isNotNull);
+      expect(pdf!.lengthInBytes, greaterThan(1000));
+    });
+
+    test('custom QR label produces a PDF', () async {
+      final pdf = await buildQrLabelsPdf(
+        items: const [
+          QrLabelItem(
+            name: 'Afzal E Services',
+            code: 'Custom QR',
+            sellPrice: 0,
+            qrData: kShopWhatsAppQr,
+          ),
+        ],
+        layout: QrLabelLayout.large,
+      );
+      expect(pdf, isNotNull);
+      expect(pdf!.lengthInBytes, greaterThan(1000));
+    });
+
+    test('toggles off still produce a PDF', () async {
+      final pdf = await buildQrLabelsPdf(
+        items: products(3),
+        layout: QrLabelLayout.medium,
+        options: const QrLabelOptions(
+          showPrice: false,
+          showCode: false,
+          showShopName: false,
+          cutGuides: false,
+        ),
+      );
+      expect(pdf, isNotNull);
+      expect(pdf!.lengthInBytes, greaterThan(1000));
     });
   });
 }

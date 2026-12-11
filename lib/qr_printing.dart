@@ -5,18 +5,24 @@ import 'package:pdf/widgets.dart' as pw;
 
 import '../core/logic.dart';
 
-/// Builds a real multi-page A4 PDF of QR labels with the `pdf` package.
+/// Builds a real multi-page A4 PDF of QR / barcode labels with the `pdf`
+/// package.
 ///
-/// * Every label contains: QR code (product code, AES-####), product name,
-///   product code, sell price in Rs, and the shop name.
+/// * Every label contains: QR code and/or Code128 barcode (product code,
+///   AES-#### — or custom text for custom labels), product name, product
+///   code, sell price in Rs, and the shop name — each line honouring
+///   [options] (Show Price / Show Code / Show Shop Name / Cut Border).
 /// * Labels are merged onto A4 pages at the chosen layout — never one
 ///   label per page.
+/// * Barcode uses the `pdf` package's own Code128 support — no extra
+///   dependency, so the offline build is unaffected. "Both" prints the QR
+///   on top and the Code128 barcode below it (best on the Large layout).
 /// * Returns `null` when [items] expands to zero labels, so the UI shows
 ///   an empty state instead of producing a blank PDF.
 Future<Uint8List?> buildQrLabelsPdf({
   required List<QrLabelItem> items,
   required QrLabelLayout layout,
-  bool cutGuides = true,
+  QrLabelOptions options = const QrLabelOptions(),
   String shopName = 'Afzal E Services',
 }) async {
   final labels = expandLabelCopies(items);
@@ -62,7 +68,7 @@ Future<Uint8List?> buildQrLabelsPdf({
                     nameSize: nameSize,
                     smallSize: smallSize,
                     qrSize: qrSize,
-                    cutGuides: cutGuides,
+                    options: options,
                     shopName: shopName,
                   ),
                 );
@@ -85,46 +91,79 @@ pw.Widget _labelCell(
   required double nameSize,
   required double smallSize,
   required double qrSize,
-  required bool cutGuides,
+  required QrLabelOptions options,
   required String shopName,
 }) {
-  final inner = pw.Column(
-    mainAxisAlignment: pw.MainAxisAlignment.center,
-    crossAxisAlignment: pw.CrossAxisAlignment.center,
-    children: [
+  final children = <pw.Widget>[];
+  // Code block: QR, Code128 barcode, or both (QR on top, barcode below).
+  final showQr = item.codeKind != LabelCodeKind.barcode;
+  final showBarcode = item.codeKind != LabelCodeKind.qr;
+  if (showQr) {
+    children.add(
       pw.BarcodeWidget(
         barcode: pw.Barcode.qrCode(),
-        data: item.code,
+        data: item.qrData,
         width: qrSize,
         height: qrSize,
       ),
-      pw.SizedBox(height: 2),
-      pw.Text(
-        item.name,
-        style: pw.TextStyle(fontSize: nameSize, fontWeight: pw.FontWeight.bold),
-        textAlign: pw.TextAlign.center,
-        maxLines: 2,
+    );
+  }
+  if (showBarcode) {
+    children.add(pw.SizedBox(height: 2));
+    children.add(
+      pw.BarcodeWidget(
+        barcode: pw.Barcode.code128(),
+        data: item.code,
+        width: qrSize * 1.4,
+        height: qrSize * 0.45,
+        drawText: false,
       ),
+    );
+  }
+  children.add(pw.SizedBox(height: 2));
+  children.add(
+    pw.Text(
+      item.name,
+      style: pw.TextStyle(fontSize: nameSize, fontWeight: pw.FontWeight.bold),
+      textAlign: pw.TextAlign.center,
+      maxLines: 2,
+    ),
+  );
+  if (options.showCode) {
+    children.add(
       pw.Text(
         item.code,
         style: pw.TextStyle(fontSize: smallSize),
         textAlign: pw.TextAlign.center,
       ),
+    );
+  }
+  if (options.showPrice && item.sellPrice > 0) {
+    children.add(
       pw.Text(
         rs(item.sellPrice),
         style: pw.TextStyle(fontSize: nameSize, fontWeight: pw.FontWeight.bold),
         textAlign: pw.TextAlign.center,
       ),
+    );
+  }
+  if (options.showShopName) {
+    children.add(
       pw.Text(
         shopName,
         style: pw.TextStyle(fontSize: smallSize - 1),
         textAlign: pw.TextAlign.center,
       ),
-    ],
+    );
+  }
+  final inner = pw.Column(
+    mainAxisAlignment: pw.MainAxisAlignment.center,
+    crossAxisAlignment: pw.CrossAxisAlignment.center,
+    children: children,
   );
   final padded = pw.Padding(padding: const pw.EdgeInsets.all(4), child: inner);
   return pw.Expanded(
-    child: cutGuides
+    child: options.cutGuides
         ? pw.Container(
             decoration: pw.BoxDecoration(
               border: pw.Border.all(color: PdfColors.grey400, width: 0.5),
