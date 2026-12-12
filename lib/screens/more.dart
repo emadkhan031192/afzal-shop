@@ -1726,9 +1726,8 @@ class _ReportsPageState extends State<ReportsPage> {
                 Expanded(
                   child: FilledButton.icon(
                     onPressed: () async {
-                      final json = const JsonEncoder.withIndent(
-                        '  ',
-                      ).convert(rows);
+                      final json = const JsonEncoder.withIndent('  ')
+                          .convert(rows);
                       await SharePlus.instance.share(
                         ShareParams(
                           files: [

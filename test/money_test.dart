@@ -105,24 +105,21 @@ void main() {
       );
     });
 
-    test(
-      'valid end-of-day sale (store): load -Deducted, Cash +Cash, Profit +Commission',
-      () async {
-        final store = await demoStore();
-        await store.buyLoad(company: 'Zong', invested: 5000, worth: 5120);
-        final err = await store.sellLoadDay(
-          given: 2500,
-          deducted: 2300,
-          commission: 200,
-          cashReceived: 2500,
-          deductedByCompany: {'Zong': 2300},
-        );
-        expect(err, isNull);
-        expect(store.loadBalance('Zong'), 5120 - 2300);
-        expect(store.cashBalance, -5000 + 2500);
-        expect(store.todayEarned(), 200); // commission only is profit
-      },
-    );
+    test('valid end-of-day sale (store): load -Deducted, Cash +Cash, Profit +Commission', () async {
+      final store = await demoStore();
+      await store.buyLoad(company: 'Zong', invested: 5000, worth: 5120);
+      final err = await store.sellLoadDay(
+        given: 2500,
+        deducted: 2300,
+        commission: 200,
+        cashReceived: 2500,
+        deductedByCompany: {'Zong': 2300},
+      );
+      expect(err, isNull);
+      expect(store.loadBalance('Zong'), 5120 - 2300);
+      expect(store.cashBalance, -5000 + 2500);
+      expect(store.todayEarned(), 200); // commission only is profit
+    });
   });
 
   group('Load — Sell, two-input form (Phase 4.1)', () {
@@ -337,66 +334,63 @@ void main() {
       expect(invoiceTotals(lines, 1130).due, 0);
     });
 
-    test(
-      'mixed invoice (store): stock + B&W 8 pages flat OFF = Rs 130, paid half -> Due',
-      () async {
-        final store = await demoStore();
-        final productId = await store.add('stock', {
-          'name': 'USB Cable',
-          'code': 'AES-1001',
-          'category': 'Mobile Accessories',
-          'buy': 800.0,
-          'sell': 1000.0,
-          'qty': 5,
-        });
-        // B&W 8 pages, flat OFF (tiered): 5x20 + 3x10 = Rs 130.
-        final printPrice = computePrintPrice(
-          kind: PrintKind.bw,
-          pages: 8,
-          flatRate: false,
-          rates: store.printRateCard,
-        );
-        expect(printPrice.total, 130);
-        final number = await store.createInvoice(
-          lines: [
-            InvoiceLine(
-              kind: 'product',
-              name: 'USB Cable',
-              price: 1000,
-              productId: productId,
-            ),
-            const InvoiceLine(
-              kind: 'printing',
-              name: 'B/W A4 × 8 pages',
-              price: 130,
-            ),
-          ],
-          paidNow: 565, // half of 1130
-          pocket: 'Cash',
-          customer: 'Ahmed',
-          phone: '03161185662',
-        );
-        expect(number, startsWith('INV-'));
-        expect(store.col('stock').first['qty'], 4); // stock down by 1
-        expect(store.cashBalance, 565); // Cash up by Paid only
-        final customer = store
-            .col('customers')
-            .firstWhere((c) => c['name'] == 'Ahmed');
-        expect(customer['balance'], 565); // Balance Due = Total - Paid
-        expect(customer['totalSpent'], 1130);
-        final invoice = store
-            .col('invoices')
-            .firstWhere((i) => i['number'] == number);
-        expect(invoice['total'], 1130);
-        expect(invoice['due'], 565);
-        // Service / linked-print lines create Pending to-dos; the printing
-        // line on this invoice created one.
-        expect(
-          store.col('todos').where((t) => (t['done'] as bool?) != true),
-          isNotEmpty,
-        );
-      },
-    );
+    test('mixed invoice (store): stock + B&W 8 pages flat OFF = Rs 130, paid half -> Due', () async {
+      final store = await demoStore();
+      final productId = await store.add('stock', {
+        'name': 'USB Cable',
+        'code': 'AES-1001',
+        'category': 'Mobile Accessories',
+        'buy': 800.0,
+        'sell': 1000.0,
+        'qty': 5,
+      });
+      // B&W 8 pages, flat OFF (tiered): 5x20 + 3x10 = Rs 130.
+      final printPrice = computePrintPrice(
+        kind: PrintKind.bw,
+        pages: 8,
+        flatRate: false,
+        rates: store.printRateCard,
+      );
+      expect(printPrice.total, 130);
+      final number = await store.createInvoice(
+        lines: [
+          InvoiceLine(
+            kind: 'product',
+            name: 'USB Cable',
+            price: 1000,
+            productId: productId,
+          ),
+          const InvoiceLine(
+            kind: 'printing',
+            name: 'B/W A4 × 8 pages',
+            price: 130,
+          ),
+        ],
+        paidNow: 565, // half of 1130
+        pocket: 'Cash',
+        customer: 'Ahmed',
+        phone: '03161185662',
+      );
+      expect(number, startsWith('INV-'));
+      expect(store.col('stock').first['qty'], 4); // stock down by 1
+      expect(store.cashBalance, 565); // Cash up by Paid only
+      final customer = store
+          .col('customers')
+          .firstWhere((c) => c['name'] == 'Ahmed');
+      expect(customer['balance'], 565); // Balance Due = Total - Paid
+      expect(customer['totalSpent'], 1130);
+      final invoice = store
+          .col('invoices')
+          .firstWhere((i) => i['number'] == number);
+      expect(invoice['total'], 1130);
+      expect(invoice['due'], 565);
+      // Service / linked-print lines create Pending to-dos; the printing
+      // line on this invoice created one.
+      expect(
+        store.col('todos').where((t) => (t['done'] as bool?) != true),
+        isNotEmpty,
+      );
+    });
 
     test('paid more than total is refused', () async {
       final store = await demoStore();
