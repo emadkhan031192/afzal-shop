@@ -429,6 +429,12 @@ class _LoginPageState extends State<LoginPage> {
               textAlign: TextAlign.center,
               style: TextStyle(color: ShopTheme.muted, fontSize: 12),
             ),
+            const SizedBox(height: 16),
+            const Text(
+              'v1.1.0',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: ShopTheme.muted, fontSize: 11),
+            ),
           ],
         ),
       ),

@@ -1,7 +1,7 @@
 name: afzal_shop_app
 description: "Afzal E Services Shop — offline-first shop, services, stock, orders and cash app for Afzal E Services, Mardan."
 publish_to: 'none'
-version: 1.1.0+2
+version: 1.1.0+4
 
 environment:
   sdk: ^3.13.0
