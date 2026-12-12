@@ -2,7 +2,7 @@ name: Android APK (debug)
 
 on:
   push:
-    branches: [main]
+    branches: [main, test/bare-hello]
   pull_request:
   workflow_dispatch:
 

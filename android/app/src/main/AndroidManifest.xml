@@ -1,6 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <uses-permission android:name="android.permission.CAMERA" />
-    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Bare test build: no camera, no network, no permissions at all. -->
     <application
         android:label="Afzal E Services Shop"
         android:name="${applicationName}"

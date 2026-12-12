@@ -1,5 +1,43 @@
 # Crash investigation — "Afzal E Services Shop has stopped" (2026-12-11)
 
+## ⚠️ ROOT CAUSE FOUND 2026-12-12 — missing MainActivity (read this first)
+
+Every APK shipped so far declares the launcher activity
+`com.afzaleservices.shop.MainActivity` in `AndroidManifest.xml`,
+but **the repository never contained a `MainActivity` source file**
+(`git log --all -- "*MainActivity*"` is empty — it was never tracked).
+Verified on the real built artifacts, not guessed:
+
+- Downloaded the Phase 4 CI arm64 **debug** APK (run 48853071210,
+  106,811,537 bytes as downloaded) and ran `dexdump` over **all 18**
+  dex files (debug builds have no R8 obfuscation). The only classes
+  under `com.afzaleservices.shop` are the generated `R`, `R$drawable`,
+  `R$mipmap`, `R$style` resource classes. **There is no
+  `com.afzaleservices.shop.MainActivity` class in the APK.**
+- The merged manifest in the same APK still declares the launcher
+  activity as `com.afzaleservices.shop.MainActivity`
+  (minSdk 24, targetSdk 36, compileSdk 36, versionName 1.1.0).
+- The Phase 4 release APK (27,053,215 bytes as downloaded) is R8
+  obfuscated, so class names alone cannot prove it there — but it was
+  built from the same source, with the same missing file.
+
+Consequence: Android tries to instantiate the launcher activity and
+throws `ClassNotFoundException` the instant the app is tapped —
+**before a single line of Dart runs**. That is exactly what the user
+saw on every APK: "Afzal E Services Shop has stopped", no UI, no
+logo, no Login. It also explains why nothing helped: the Phase 2/3
+Firebase guards, the Phase 3 lazy init, removing `mobile_scanner`,
+the release build — none of that code ever executed. The build
+succeeds in CI because building does not require the activity class
+to exist; only launching does.
+
+Fix: add the standard Flutter launcher activity
+`android/app/src/main/kotlin/com/afzaleservices/shop/MainActivity.kt`
+(`class MainActivity : FlutterActivity()`). This branch
+(`test/bare-hello`) includes it. Once this bare build opens on the
+phone, the same one-file fix must be applied to `main` — nothing else
+about the crash needs changing.
+
 ## What the user saw
 
 WhatsApp self-chat screenshot, 11:44, Vgotel Note 23, Android 14:
