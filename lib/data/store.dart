@@ -617,6 +617,28 @@ class ShopStore extends ChangeNotifier {
   double todayProfit() =>
       profitToday(earnedToday: todayEarned(), expensesToday: todayExpenses());
 
+  // ---------- Phase 4.1 — by-date figures (date filter bars) ----------
+  // Balances (cash / load / online) are LIVE and stay live — only the
+  // dated figures below move when the user picks a previous date.
+
+  /// Rows of [coll] whose 'date' is exactly [date].
+  List<Map<String, dynamic>> rowsOn(String coll, String date) =>
+      col(coll).where((r) => r['date'] == date).toList();
+
+  /// Revenue (turnover) on one date.
+  double revenueOn(String date) => _sum(salesOn(date), 'amount');
+
+  /// Earned (profit) on one date.
+  double earnedOn(String date) => _sum(salesOn(date), 'profit');
+
+  /// Expenses on one date.
+  double expensesOn(String date) =>
+      _sum(col('expenses').where((e) => e['date'] == date), 'amount');
+
+  /// Profit (earned − expenses) on one date.
+  double profitOn(String date) =>
+      profitToday(earnedToday: earnedOn(date), expensesToday: expensesOn(date));
+
   Future<void> _setCash(double value) async {
     money['cashBalance'] = roundMoney(value);
     await _saveProfileDoc();
@@ -674,6 +696,34 @@ class ShopStore extends ChangeNotifier {
   }
 
   /// End-of-day Sell Load (ONE entry for the whole day).
+  ///
+  /// Phase 4.1 — two-input form: the user enters only Sold and
+  /// Commission. Stored exactly as before (given=Sold,
+  /// deducted=Sold−Commission, cashReceived=Sold) so history, Reports
+  /// and Cash Close keep working unchanged.
+  ///
+  /// Returns null on success, or the validation error string when
+  /// Commission > Sold — in that case NOTHING is saved.
+  Future<String?> sellLoadSimple({
+    required String company,
+    required double sold,
+    required double commission,
+  }) async {
+    final error = validateSellLoadSimple(sold: sold, commission: commission);
+    if (error != null) return error;
+    final deducted = roundMoney(sold - commission);
+    return sellLoadDay(
+      given: sold,
+      deducted: deducted,
+      commission: commission,
+      cashReceived: sold,
+      deductedByCompany: {company: deducted},
+    );
+  }
+
+  /// End-of-day Sell Load (ONE entry for the whole day), full 4-number
+  /// form — kept for the stored model and for tests. The Sell Load
+  /// screen now calls [sellLoadSimple] instead.
   ///
   /// Returns null on success, or the validation error string when the
   /// numbers do not add up — in that case NOTHING is saved (no balance

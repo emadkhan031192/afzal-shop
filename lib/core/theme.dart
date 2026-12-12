@@ -42,10 +42,37 @@ class ShopTheme {
 
 /// Small shared UI helpers.
 class Ui {
-  static String todayKey() {
-    final n = DateTime.now();
-    return '${n.year}-${n.month.toString().padLeft(2, '0')}-'
-        '${n.day.toString().padLeft(2, '0')}';
+  static String dateKeyOf(DateTime d) =>
+      '${d.year}-${d.month.toString().padLeft(2, '0')}-'
+      '${d.day.toString().padLeft(2, '0')}';
+
+  static String todayKey() => dateKeyOf(DateTime.now());
+
+  /// '2026-12-10' → DateTime (falls back to today on bad input).
+  static DateTime dateOfKey(String ymd) {
+    final parts = ymd.split('-');
+    if (parts.length == 3) {
+      final y = int.tryParse(parts[0]);
+      final m = int.tryParse(parts[1]);
+      final d = int.tryParse(parts[2]);
+      if (y != null && m != null && d != null) {
+        return DateTime(y, m, d);
+      }
+    }
+    return DateTime.now();
+  }
+
+  static bool isTodayKey(String ymd) => ymd == todayKey();
+
+  /// '2026-12-10' → '10 Dec 2026' (the format shown by every date bar).
+  static String displayDate(String ymd) {
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    final d = dateOfKey(ymd);
+    if (ymd.split('-').length != 3) return ymd;
+    return '${d.day} ${months[d.month - 1]} ${d.year}';
   }
 
   static String monthKey([DateTime? d]) {

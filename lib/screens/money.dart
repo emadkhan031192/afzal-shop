@@ -92,39 +92,46 @@ class _LoadPageState extends State<LoadPage> {
   String _buyCompany = 'Zong';
   final _invested = TextEditingController();
   final _worth = TextEditingController();
+  // Phase 4.1 — Sell Load takes TWO inputs only: Load Sold + Commission.
   String _sellCompany = 'Zong';
-  final _given = TextEditingController();
-  final _deducted = TextEditingController();
+  final _sold = TextEditingController();
   final _commission = TextEditingController();
-  final _cashReceived = TextEditingController();
-  final _sellCustomer = TextEditingController();
-  final _sellPhone = TextEditingController();
   String? _buyError;
   String? _sellError;
+  // Phase 4.1 — date filter for the End-of-Day Summary + Load history.
+  DateTime _date = DateTime.now();
 
   @override
   void dispose() {
     _invested.dispose();
     _worth.dispose();
-    _given.dispose();
-    _deducted.dispose();
+    _sold.dispose();
     _commission.dispose();
-    _cashReceived.dispose();
-    _sellCustomer.dispose();
-    _sellPhone.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final store = _store(context);
-    final today = Ui.todayKey();
-    final summary = store.loadDaySummary(today);
+    final dateKey = Ui.dateKeyOf(_date);
+    final summary = store.loadDaySummary(dateKey);
     final invested = double.tryParse(_invested.text) ?? 0;
     final worth = double.tryParse(_worth.text) ?? 0;
     final preview = invested > 0
         ? buyLoadMath(invested: invested, worth: worth)
         : null;
+    // Phase 4.1 — live Sell Load preview from the real current balance.
+    final sold = double.tryParse(_sold.text) ?? 0;
+    final commission = double.tryParse(_commission.text) ?? 0;
+    final sellMath = sellLoadSimpleMath(
+      sold: sold,
+      commission: commission,
+      loadBalance: store.loadBalance(_sellCompany),
+    );
+    final sellHint = (sold > 0 || commission > 0)
+        ? validateSellLoadSimple(sold: sold, commission: commission)
+        : null;
+    final history = store.rowsOn('loadTxns', dateKey).reversed.toList();
     return ListenableBuilder(
       listenable: store,
       builder: (_, _) => Scaffold(
@@ -132,6 +139,11 @@ class _LoadPageState extends State<LoadPage> {
         body: ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            DateFilterBar(
+              dateKey: dateKey,
+              onPick: (d) => setState(() => _date = d),
+            ),
+            const SizedBox(height: 8),
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(16),

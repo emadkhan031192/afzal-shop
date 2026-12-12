@@ -7,13 +7,12 @@
 /// cases):
 /// * Buy Load: Bonus = Worth Received − Invested.
 ///   Example: invest Rs 5,000, receive worth Rs 5,120 → Bonus Rs 120.
-/// * Sell Load (ONE end-of-day entry): Given = Deducted + Commission and
-///   Cash Received = Given.
-///   Example (10 × Zong 250 pack): Given 2,500, Deducted 2,300,
-///   Commission 200, Cash Received 2,500.
-///   Effects: load balance −Deducted (NOT −Given), Cash +Cash Received,
-///   Profit +Commission. A mismatch is NEVER saved silently — validation
-///   returns an error string and the caller must show it and refuse to save.
+/// * Sell Load (ONE end-of-day entry, TWO inputs only — Phase 4.1):
+///   the user enters Load Sold and Commission Earned. Deducted =
+///   Sold − Commission; Cash Received = Sold.
+///   Example: Sold 2,500, Commission 200 → Deducted 2,300.
+///   Effects: load balance −Deducted (NOT −Sold), Cash +Sold,
+///   Profit +Commission. Commission may never exceed Sold.
 /// * Normal load: Given = Deducted, Commission 0.
 ///
 /// ONLINE ACCOUNTS (Easypaisa / JazzCash / UBL / Bank of Khyber + any
@@ -127,6 +126,47 @@ String? validateSellLoad({
   required double cashReceived,
   required double commission,
 }) => (loadDelta: -deducted, cashDelta: cashReceived, profitDelta: commission);
+
+// ---------------------------------------------------------------------------
+// Load — Sell, two-input form (Phase 4.1)
+// ---------------------------------------------------------------------------
+
+/// Two-input Sell Load maths (pure — drives the live preview and the
+/// tests). [loadBalance] is the company's CURRENT balance, so the preview
+/// shows what is really left after this sale — never a hard-coded number.
+///
+/// Sold 2,500, Commission 200, balance 5,120 → Deducted 2,300,
+/// 2,820 left, Cash +2,500, Profit +200.
+({double deducted, double remainingLoad, double cashDelta, double profitDelta})
+sellLoadSimpleMath({
+  required double sold,
+  required double commission,
+  required double loadBalance,
+}) {
+  final deducted = roundMoney(sold - commission);
+  return (
+    deducted: deducted,
+    remainingLoad: roundMoney(loadBalance - deducted),
+    cashDelta: sold,
+    profitDelta: commission,
+  );
+}
+
+/// Validation for the two-input Sell Load form. One rule: 0 ≤ Commission
+/// ≤ Sold. Returns null when OK, otherwise the single plain line the UI
+/// shows and refuses to save on.
+String? validateSellLoadSimple({
+  required double sold,
+  required double commission,
+}) {
+  if (sold < 0 || commission < 0) {
+    return 'Amounts cannot be negative — check the numbers and try again.';
+  }
+  if (commission > sold + 0.01) {
+    return 'Commission cannot be more than Load Sold';
+  }
+  return null;
+}
 
 // ---------------------------------------------------------------------------
 // Online accounts — fees and effects
