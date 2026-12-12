@@ -2,8 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../core/logic.dart';
-import '../core/money.dart';
-import '../core/printing_rates.dart';
 import '../core/theme.dart';
 import '../data/store.dart';
 import '../widgets/store_scope.dart';
@@ -139,7 +137,7 @@ class _SellScreenState extends State<SellScreen> {
       builder: (ctx) => SimpleDialog(
         title: const Text('Add service'),
         children: [
-          for (final s in store.services)
+          for (final s in store.nonPrintingServices())
             SimpleDialogOption(
               onPressed: () => Navigator.pop(ctx, s),
               child: Text(s['name'] as String),
@@ -157,69 +155,62 @@ class _SellScreenState extends State<SellScreen> {
     _addRow({'kind': 'service', 'name': svc['name'], 'price': price, 'qty': 1});
   }
 
+  /// Flat print pricing from the Services List (Printing category):
+  /// Total = price × qty. No tiers, no flat-rate switch.
   Future<void> _pickPrinting() async {
-    final type = await showDialog<String>(
+    final services = store.printingServices();
+    if (services.isEmpty) {
+      Ui.snack(
+        context,
+        'No printing services yet — add them in Services List first.',
+      );
+      return;
+    }
+    final picked = await showDialog<String>(
       context: context,
       builder: (ctx) => SimpleDialog(
-        title: const Text('Printing type'),
+        title: const Text('Printing — pick a service'),
         children: [
-          for (final t in kPrintTypes)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(ctx, t),
-              child: Text(
-                '$t — ${rs((store.printRates[t] as num?)?.toDouble() ?? 0)}',
+          for (final group in ['Photo', 'Colour', 'B&W']) ...[
+            if (services.any(
+              (s) => store.printGroupOf(s['name'] as String? ?? '') == group,
+            ))
+              Padding(
+                padding: const EdgeInsets.fromLTRB(24, 12, 24, 4),
+                child: Text(
+                  group == 'B&W' ? 'Black & White' : group,
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
               ),
-            ),
+            for (final s in services.where(
+              (s) => store.printGroupOf(s['name'] as String? ?? '') == group,
+            ))
+              SimpleDialogOption(
+                onPressed: () => Navigator.pop(ctx, s['name'] as String),
+                child: Text(
+                  '${s['name']} — ${rs(store.printRateForService(s['name'] as String? ?? ''))} / page',
+                ),
+              ),
+          ],
         ],
       ),
     );
-    if (type == null) return;
-    final kind = printKindForType(type);
-    if (kind != null) {
-      // B/W A4 / Colour A4: tiered pricing (first 5 pages tier 1, rest
-      // tier 2). The cart row carries the priced total + breakdown.
-      final pages = await Ui.moneyPrompt(
-        context,
-        title: 'Pages — $type',
-        initial: 1,
-      );
-      if (pages == null) return;
-      final price = computePrintPrice(
-        kind: kind,
-        pages: pages.toInt(),
-        flatRate: false,
-        rates: store.printRateCard,
-      );
-      _addRow({
-        'kind': 'printing',
-        'name': '$type × ${price.pages} pages',
-        'price': price.total,
-        'qty': 1,
-        'note': price.lines.join('  ·  '),
-      });
-      return;
-    }
-    // Other types: stored rate when set, otherwise the B&W rate — no
-    // fixed rate invented for Photocopy / Photo / Scanning / ID Card.
-    final rate = otherPrintRate(
-      type: type,
-      storedRates: store.printRates,
-      bwTier1: store.printRateCard.bwTier1,
-    );
+    if (picked == null) return;
+    final rate = store.printRateForService(picked);
     final qty = await Ui.moneyPrompt(
       context,
-      title: 'Quantity — $type',
+      title: 'Pages / Quantity — $picked (${rs(rate)} / page)',
       initial: 1,
     );
     if (qty == null) return;
     _addRow({
       'kind': 'printing',
-      'name': type,
+      'name': picked,
       'price': rate,
       'qty': qty.toInt(),
     });
     if (rate == 0) {
-      Ui.snack(context, 'Rate for $type is Rs 0 — set it in Printing.');
+      Ui.snack(context, 'Rate for $picked is Rs 0 — set it in Services List.');
     }
   }
 
@@ -311,6 +302,12 @@ class _SellScreenState extends State<SellScreen> {
     if (_cart.isEmpty) {
       Ui.snack(context, 'Cart is empty.');
       return;
+    }
+    // Same as the invoice page: make sure an online pocket has an
+    // account row, or money paid into it would not count in the
+    // Online total ('Bank' has no seeded row).
+    if (_payment != 'Cash' && _payment != 'Udhar') {
+      await store.addOnlineAccount(_payment);
     }
     final customer = _customer.text.trim();
     final phone = _phone.text.trim();

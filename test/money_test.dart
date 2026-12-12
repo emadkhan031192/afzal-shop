@@ -118,7 +118,8 @@ void main() {
       expect(err, isNull);
       expect(store.loadBalance('Zong'), 5120 - 2300);
       expect(store.cashBalance, -5000 + 2500);
-      expect(store.todayEarned(), 200); // commission only is profit
+      // Earned = buy bonus 120 + sell commission 200 (one ledger).
+      expect(store.todayEarned(), 320);
     });
   });
 
@@ -167,7 +168,8 @@ void main() {
       expect(err, isNull);
       expect(store.loadBalance('Zong'), 2820); // 5120 - 2300
       expect(store.cashBalance, -5000 + 2500);
-      expect(store.todayEarned(), 200);
+      // Earned = buy bonus 120 + sell commission 200 (one ledger).
+      expect(store.todayEarned(), 320);
       final txn = store.col('loadTxns').firstWhere((t) => t['kind'] == 'sell');
       expect(txn['given'], 2500);
       expect(txn['deducted'], 2300);
@@ -239,6 +241,8 @@ void main() {
           'amount': 50.0,
           'date': '2026-12-10',
         });
+        // Raw records get their ledger rows from the self-heal backfill.
+        await store.moneySelfHeal();
         expect(store.rowsOn('sales', '2026-12-10').length, 1);
         expect(store.rowsOn('sales', '2026-12-10').first['desc'], 'USB Cable');
         expect(store.rowsOn('sales', '2026-12-08'), isEmpty);
@@ -277,7 +281,7 @@ void main() {
       expect(store.cashBalance, -5000 + 1010);
     });
 
-    test('Withdraw direction: account +Amount, Cash -(Amount+Fee)', () async {
+    test('Withdraw direction: account +Amount, Cash -(Amount-Fee)', () async {
       final store = await demoStore();
       await store.recordOnlineTxn(
         account: 'JazzCash',
@@ -291,7 +295,8 @@ void main() {
       );
       expect(fee, 20); // Rs 20 / 1000 withdraw
       expect(store.onlineBalance('JazzCash'), 6000);
-      expect(store.cashBalance, -5000 - 1020);
+      // Shop hands the customer 1000 - 20 fee = 980 cash (keeps the fee).
+      expect(store.cashBalance, -5000 - 980);
       expect(store.onlineBalance('Easypaisa'), 0);
     });
 
@@ -334,7 +339,7 @@ void main() {
       expect(invoiceTotals(lines, 1130).due, 0);
     });
 
-    test('mixed invoice (store): stock + B&W 8 pages flat OFF = Rs 130, paid half -> Due', () async {
+    test('mixed invoice (store): stock + B&W 8 pages flat = Rs 160, paid half -> Due', () async {
       final store = await demoStore();
       final productId = await store.add('stock', {
         'name': 'USB Cable',
@@ -344,14 +349,10 @@ void main() {
         'sell': 1000.0,
         'qty': 5,
       });
-      // B&W 8 pages, flat OFF (tiered): 5x20 + 3x10 = Rs 130.
-      final printPrice = computePrintPrice(
-        kind: PrintKind.bw,
-        pages: 8,
-        flatRate: false,
-        rates: store.printRateCard,
-      );
-      expect(printPrice.total, 130);
+      // B&W 8 pages, flat: 8x20 = Rs 160.
+      final printPrice = computePrintPrice(kind: PrintKind.bw, pages: 8);
+      expect(printPrice.total, 160);
+      expect(printPrice.lines, ['8 × Rs 20 = Rs 160']);
       final number = await store.createInvoice(
         lines: [
           InvoiceLine(
@@ -363,33 +364,36 @@ void main() {
           const InvoiceLine(
             kind: 'printing',
             name: 'B/W A4 × 8 pages',
-            price: 130,
+            price: 160,
           ),
         ],
-        paidNow: 565, // half of 1130
+        paidNow: 580, // half of 1160
         pocket: 'Cash',
         customer: 'Ahmed',
         phone: '03161185662',
       );
       expect(number, startsWith('INV-'));
       expect(store.col('stock').first['qty'], 4); // stock down by 1
-      expect(store.cashBalance, 565); // Cash up by Paid only
+      expect(store.cashBalance, 580); // Cash up by Paid only
       final customer = store
           .col('customers')
           .firstWhere((c) => c['name'] == 'Ahmed');
-      expect(customer['balance'], 565); // Balance Due = Total - Paid
-      expect(customer['totalSpent'], 1130);
+      expect(customer['balance'], 580); // Balance Due = Total - Paid
+      expect(customer['totalSpent'], 1160);
       final invoice = store
           .col('invoices')
           .firstWhere((i) => i['number'] == number);
-      expect(invoice['total'], 1130);
-      expect(invoice['due'], 565);
+      expect(invoice['total'], 1160);
+      expect(invoice['due'], 580);
       // Service / linked-print lines create Pending to-dos; the printing
       // line on this invoice created one.
       expect(
         store.col('todos').where((t) => (t['done'] as bool?) != true),
         isNotEmpty,
       );
+      // The printing line also created a Printing history record.
+      expect(store.col('printing').length, 1);
+      expect(store.col('printing').first['total'], 160);
     });
 
     test('paid more than total is refused', () async {
@@ -429,17 +433,10 @@ void main() {
       );
     });
 
-    test('other print types fall back to the B&W rate when unset', () {
+    test('other print types fall back to the flat B&W rate when unset', () {
+      expect(otherPrintRate(type: 'Photocopy', storedRates: {}), 20);
       expect(
-        otherPrintRate(type: 'Photocopy', storedRates: {}, bwTier1: 20),
-        20,
-      );
-      expect(
-        otherPrintRate(
-          type: 'Photocopy',
-          storedRates: {'Photocopy': 5.0},
-          bwTier1: 20,
-        ),
+        otherPrintRate(type: 'Photocopy', storedRates: {'Photocopy': 5.0}),
         5,
       );
     });
@@ -468,42 +465,53 @@ void main() {
       expect(close.closingCash, 3500);
     });
 
-    test(
-      'closeDay (store): saves once, carries closing cash as tomorrow opening',
-      () async {
-        final store = await demoStore();
-        await store.buyLoad(company: 'Zong', invested: 5000, worth: 5120);
-        await store.sellLoadDay(
-          given: 2500,
-          deducted: 2300,
-          commission: 200,
-          cashReceived: 2500,
-          deductedByCompany: {'Zong': 2300},
-        );
-        await store.recordOnlineTxn(
-          account: 'Easypaisa',
-          kind: 'deposit',
-          amount: 5000,
-        );
-        await store.recordOnlineTxn(
-          account: 'Easypaisa',
-          kind: 'send',
-          amount: 1000,
-        );
-        final record = await store.closeDay();
-        expect(record, isNotNull);
-        final total = (record!['totalMoney'] as num).toDouble();
-        expect(
-          total,
-          store.cashBalance + store.loadTotal() + store.onlineTotal(),
-        );
-        expect(store.cashOpening, store.cashBalance);
-        expect(
-          await store.closeDay(),
-          isNull,
-        ); // already closed: no double close
-      },
-    );
+    test('closeDay (store): saves once, never overwrites balances, closing '
+        'cash becomes tomorrow\'s opening', () async {
+      final store = await demoStore();
+      await store.buyLoad(company: 'Zong', invested: 5000, worth: 5120);
+      await store.sellLoadDay(
+        given: 2500,
+        deducted: 2300,
+        commission: 200,
+        cashReceived: 2500,
+        deductedByCompany: {'Zong': 2300},
+      );
+      await store.recordOnlineTxn(
+        account: 'Easypaisa',
+        kind: 'deposit',
+        amount: 5000,
+      );
+      await store.recordOnlineTxn(
+        account: 'Easypaisa',
+        kind: 'send',
+        amount: 1000,
+      );
+      final cashBefore = store.cashBalance;
+      final loadBefore = store.loadTotal();
+      final onlineBefore = store.onlineTotal();
+      final record = await store.closeDay();
+      expect(record, isNotNull);
+      final total = (record!['totalMoney'] as num).toDouble();
+      expect(
+        total,
+        store.cashBalance + store.loadTotal() + store.onlineTotal(),
+      );
+      // Closing never overwrites balances.
+      expect(store.cashBalance, cashBefore);
+      expect(store.loadTotal(), loadBefore);
+      expect(store.onlineTotal(), onlineBefore);
+      // Opening is derived from the ledger: nothing before today.
+      expect(record['opening'], 0);
+      expect(await store.closeDay(), isNull); // already closed: no double close
+      // Tomorrow's derived opening IS the closing cash.
+      final tomorrow = Ui.dateKeyOf(
+        DateTime.now().add(const Duration(days: 1)),
+      );
+      expect(
+        (store.dayOpening(tomorrow)['cash'] as num).toDouble(),
+        store.cashBalance,
+      );
+    });
 
     test('Pay Udhar: Cash up, Balance Due down', () async {
       final store = await demoStore();

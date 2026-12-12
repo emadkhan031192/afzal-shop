@@ -7,12 +7,12 @@ import 'package:url_launcher/url_launcher.dart';
 import '../core/crash_log.dart';
 import '../core/logic.dart';
 import '../core/money.dart';
-import '../core/printing_rates.dart';
 import '../core/theme.dart';
 import '../data/store.dart';
 import '../widgets/date_filter.dart';
 import '../widgets/store_scope.dart';
 import 'money.dart';
+import 'services.dart';
 
 /// "More" hub — the sections that live off the bottom nav: Customers +
 /// Khata, Cash Register, Expenses, Vendors, Printing, Recharge, Online
@@ -119,12 +119,30 @@ class CustomersPage extends StatelessWidget {
                           c['address'] as String,
                       ].join(' · '),
                     ),
-                    trailing: Text(
-                      'Due ${rs(bal)}',
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        color: bal > 0 ? ShopTheme.orange : ShopTheme.green,
-                      ),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'Due ${rs(bal)}',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            color: bal > 0 ? ShopTheme.orange : ShopTheme.green,
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(
+                            Icons.delete_outline,
+                            color: Colors.red,
+                          ),
+                          tooltip: 'Delete',
+                          onPressed: () => confirmDeleteRecord(
+                            context,
+                            store,
+                            'customers',
+                            c['id'] as String,
+                          ),
+                        ),
+                      ],
                     ),
                     onTap: () => _customerSheet(context, store, c),
                   );
@@ -212,29 +230,10 @@ class CustomersPage extends StatelessWidget {
     ShopStore store,
     Map<String, dynamic> c,
   ) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Delete customer?'),
-        content: Text(
-          'Delete ${c['name']} permanently? Their sales stay in Reports, '
-          'but the khata balance is lost.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
-    );
-    if (ok == true) {
-      await store.remove('customers', c['id'] as String);
-    }
+    // Shared delete flow: the dialog shows what the delete reverses
+    // (invoices/sales stay; only the khata record goes) before anything
+    // is removed.
+    await confirmDeleteRecord(context, store, 'customers', c['id'] as String);
   }
 
   Future<void> _customerSheet(
@@ -492,10 +491,15 @@ class _CashPageState extends State<CashPage> {
                     initial: store.cashOpening,
                   );
                   if (opening == null) return;
-                  store.money['cashOpening'] = opening;
-                  await store.saveProfile();
+                  await store.setCashOpening(opening);
                 },
                 child: const Text('Correct cash opening'),
+              ),
+              const SizedBox(height: 8),
+              FilledButton.icon(
+                onPressed: () => showAddCashDialog(context, store),
+                icon: const Icon(Icons.add),
+                label: const Text('Add Cash'),
               ),
             ],
             const Divider(height: 32),
@@ -559,26 +563,71 @@ class ExpensesPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final store = this.store ?? _store(context);
+    final (paid: paidCount, total: totalCount) = store.monthlyPaidCount(
+      Ui.monthKey(),
+    );
+    final expenses = store.col('expenses');
     return StorePage(
       store: store,
       child: Scaffold(
         appBar: AppBar(title: const Text('Expenses')),
-        body: store.col('expenses').isEmpty
-            ? Ui.empty('No expenses recorded yet.')
-            : ListView.builder(
-                itemCount: store.col('expenses').length,
-                itemBuilder: (ctx, i) {
-                  final e = store.col('expenses')[i];
-                  return ListTile(
-                    title: Text(e['desc'] as String? ?? ''),
-                    subtitle: Text(
-                      '${e['category'] ?? ''} · ${e['date'] ?? ''}'
-                      '${(e['pocket'] as String?)?.isNotEmpty == true ? ' · Pocket: ${e['pocket']}' : ''}',
-                    ),
-                    trailing: Text(rs((e['amount'] as num?)?.toDouble() ?? 0)),
-                  );
-                },
+        body: Column(
+          children: [
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.store),
+                title: const Text('Shop Expenses — Monthly'),
+                subtitle: Text(
+                  totalCount == 0
+                      ? 'None added yet — tap to add rent, bills, …'
+                      : '$paidCount of $totalCount paid this month — tap to open',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => pushStorePage(
+                  context,
+                  store,
+                  MonthlyShopExpensesPage(store: store),
+                ),
               ),
+            ),
+            Expanded(
+              child: expenses.isEmpty
+                  ? Ui.empty('No expenses recorded yet.')
+                  : ListView.builder(
+                      itemCount: expenses.length,
+                      itemBuilder: (ctx, i) {
+                        final e = expenses[i];
+                        return ListTile(
+                          title: Text(e['desc'] as String? ?? ''),
+                          subtitle: Text(
+                            '${e['category'] ?? ''} · ${e['date'] ?? ''}'
+                            '${(e['pocket'] as String?)?.isNotEmpty == true ? ' · Pocket: ${e['pocket']}' : ''}',
+                          ),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(rs((e['amount'] as num?)?.toDouble() ?? 0)),
+                              IconButton(
+                                icon: const Icon(
+                                  Icons.delete_outline,
+                                  color: Colors.red,
+                                ),
+                                tooltip: 'Delete',
+                                onPressed: () => confirmDeleteRecord(
+                                  context,
+                                  store,
+                                  'expenses',
+                                  e['id'] as String,
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
         floatingActionButton: FloatingActionButton(
           onPressed: () async {
             final desc = await Ui.textPrompt(
@@ -608,15 +657,348 @@ class ExpensesPage extends StatelessWidget {
               ),
             );
             if (pocket == null) return;
-            await store.addExpensePocket(
-              desc: desc,
-              amount: amt,
-              pocket: pocket,
-            );
+            try {
+              await store.addExpensePocket(
+                desc: desc,
+                amount: amt,
+                pocket: pocket,
+              );
+            } on StateError catch (e) {
+              // Not enough in the pocket — the store saved nothing.
+              if (context.mounted) Ui.snack(context, e.message);
+              return;
+            }
             if (context.mounted) {
               Ui.snack(context, 'Expense saved — $pocket −${rs(amt)}.');
             }
           },
+          child: const Icon(Icons.add),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Add Cash — cash (or an online account) in, from anywhere: the
+// Dashboard Total card and the Cash Register page. Source starts empty,
+// Pocket defaults to Cash, Date defaults to today, Note is optional.
+// ---------------------------------------------------------------------------
+
+Future<void> showAddCashDialog(BuildContext context, ShopStore store) async {
+  final source = TextEditingController();
+  final amount = TextEditingController();
+  final note = TextEditingController();
+  var pocket = 'Cash';
+  var date = DateTime.now();
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setD) => AlertDialog(
+        title: const Text('Add Cash'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: source,
+                decoration: Ui.dec('Source'),
+                autofocus: true,
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: amount,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                decoration: Ui.dec('Amount (Rs)'),
+              ),
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                initialValue: pocket,
+                decoration: Ui.dec('Pocket'),
+                items: [
+                  const DropdownMenuItem(value: 'Cash', child: Text('Cash')),
+                  for (final a in store.col('onlineAccounts'))
+                    DropdownMenuItem(
+                      value: a['name'] as String,
+                      child: Text(a['name'] as String),
+                    ),
+                ],
+                onChanged: (v) => setD(() => pocket = v ?? 'Cash'),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text('Date: ${Ui.displayDate(Ui.dateKeyOf(date))}'),
+                  ),
+                  TextButton(
+                    onPressed: () async {
+                      final picked = await showDatePicker(
+                        context: ctx,
+                        initialDate: date,
+                        firstDate: DateTime(2024),
+                        lastDate: DateTime.now(),
+                      );
+                      if (picked != null) setD(() => date = picked);
+                    },
+                    child: const Text('Pick date'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: note,
+                decoration: Ui.dec('Note (optional)'),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    ),
+  );
+  if (ok != true) return;
+  final amt = double.tryParse(amount.text) ?? 0;
+  if (source.text.trim().isEmpty) {
+    if (context.mounted) {
+      Ui.snack(context, 'Enter the source — e.g. Personal money.');
+    }
+    return;
+  }
+  if (amt <= 0) {
+    if (context.mounted) Ui.snack(context, 'Enter an amount above Rs 0.');
+    return;
+  }
+  try {
+    await store.addCashIn(
+      source: source.text.trim(),
+      amount: amt,
+      pocket: pocket,
+      date: Ui.dateKeyOf(date),
+      note: note.text.trim(),
+    );
+  } on ArgumentError catch (e) {
+    if (context.mounted) Ui.snack(context, e.message);
+    return;
+  }
+  if (context.mounted) {
+    Ui.snack(context, 'Cash added — $pocket +${rs(amt)}.');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shop Expenses — Monthly. The definitions list starts EMPTY — the user
+// adds name + amount. Each row shows Paid ✅ + date or ❌ Not Paid for
+// the current month, with Mark Paid (pocket picker, Cash default),
+// Unmark and delete-definition buttons. Last 3 months below.
+// ---------------------------------------------------------------------------
+
+class MonthlyShopExpensesPage extends StatefulWidget {
+  const MonthlyShopExpensesPage({super.key, this.store});
+
+  /// Explicit store — pushed above the shell's StoreScope, so the store
+  /// must travel with the page. Null falls back to the nearest scope (or
+  /// the last installed store).
+  final ShopStore? store;
+
+  @override
+  State<MonthlyShopExpensesPage> createState() =>
+      _MonthlyShopExpensesPageState();
+}
+
+class _MonthlyShopExpensesPageState extends State<MonthlyShopExpensesPage> {
+  @override
+  Widget build(BuildContext context) {
+    final store = widget.store ?? _store(context);
+    final monthKey = Ui.monthKey();
+    final defs = store.monthlyShopExpenses;
+    final (paid: paidCount, total: totalCount) = store.monthlyPaidCount(
+      monthKey,
+    );
+    // Last 3 months (including this one), newest first.
+    final now = DateTime.now();
+    final months = [
+      for (var i = 0; i < 3; i++)
+        Ui.monthKey(DateTime(now.year, now.month - i, 1)),
+    ];
+    return StorePage(
+      store: store,
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Shop Expenses — Monthly')),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Text(
+              'This month ($monthKey): $paidCount of $totalCount paid',
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Monthly shop expenses (rent, bills, …) are separate from '
+              'daily expenses. Marking one Paid takes it from the picked '
+              'pocket; the Dashboard "With expenses" view subtracts only '
+              'the unpaid ones.',
+              style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            if (defs.isEmpty)
+              Ui.empty('No monthly shop expenses yet — add one with + below.')
+            else
+              ...defs.map((e) {
+                final id = e['id'] as String? ?? '';
+                final name = e['name'] as String? ?? '';
+                final amount = (e['amount'] as num?)?.toDouble() ?? 0;
+                // Paid state lives on the definition: paid[monthKey] is
+                // the expense record id when this month is paid.
+                final paidMap = (e['paid'] as Map?) ?? {};
+                final isPaid = paidMap[monthKey] is String;
+                return ListTile(
+                  title: Text(name),
+                  subtitle: Text(isPaid ? 'Paid ✅' : '❌ Not Paid'),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        rs(amount),
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      if (isPaid)
+                        TextButton(
+                          onPressed: () async {
+                            await store.unmarkMonthlyPaid(id, monthKey);
+                          },
+                          child: const Text('Unmark'),
+                        )
+                      else
+                        TextButton(
+                          onPressed: () async {
+                            final pocket = await showDialog<String>(
+                              context: context,
+                              builder: (ctx) => SimpleDialog(
+                                title: const Text('Which pocket pays?'),
+                                children: [
+                                  for (final p in [
+                                    'Cash',
+                                    ...store
+                                        .col('onlineAccounts')
+                                        .map((a) => a['name'] as String),
+                                  ])
+                                    SimpleDialogOption(
+                                      onPressed: () => Navigator.pop(ctx, p),
+                                      child: Text(p),
+                                    ),
+                                ],
+                              ),
+                            );
+                            if (pocket == null) return;
+                            try {
+                              await store.markMonthlyPaid(id, pocket: pocket);
+                            } on StateError catch (e) {
+                              // Not enough in the pocket — nothing saved.
+                              if (context.mounted) {
+                                Ui.snack(context, e.message);
+                              }
+                              return;
+                            }
+                            if (context.mounted) {
+                              Ui.snack(
+                                context,
+                                '$name marked Paid — $pocket −${rs(amount)}.',
+                              );
+                            }
+                          },
+                          child: const Text('Mark Paid'),
+                        ),
+                      IconButton(
+                        icon: const Icon(
+                          Icons.delete_outline,
+                          color: Colors.red,
+                        ),
+                        tooltip: 'Delete',
+                        onPressed: () async {
+                          final ok = await showDialog<bool>(
+                            context: context,
+                            builder: (ctx) => AlertDialog(
+                              title: const Text('Delete this expense?'),
+                              content: Text(
+                                'Delete "$name" (${rs(amount)}) permanently? '
+                                'Past payment records stay — only this '
+                                'definition is removed.\n\nThis cannot be undone.',
+                              ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(ctx, false),
+                                  child: const Text('Cancel'),
+                                ),
+                                FilledButton(
+                                  onPressed: () => Navigator.pop(ctx, true),
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: Colors.red,
+                                  ),
+                                  child: const Text('Delete'),
+                                ),
+                              ],
+                            ),
+                          );
+                          if (ok == true) {
+                            await store.removeMonthlyShopExpense(id);
+                            if (context.mounted) {
+                              Ui.snack(context, 'Deleted — $name.');
+                            }
+                          }
+                        },
+                      ),
+                    ],
+                  ),
+                );
+              }),
+            const Divider(height: 32),
+            const Text(
+              'Last 3 months',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            ...months.map((m) {
+              final (paid: p, total: t) = store.monthlyPaidCount(m);
+              return ListTile(
+                title: Text(m),
+                trailing: Text(
+                  t == 0 ? 'None added' : '$p of $t paid',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+              );
+            }),
+          ],
+        ),
+        floatingActionButton: FloatingActionButton(
+          onPressed: () async {
+            final name = await Ui.textPrompt(
+              context,
+              title: 'Add monthly shop expense',
+              label: 'Name (e.g. Shop rent)',
+            );
+            if (name == null || name.isEmpty) return;
+            final amount = await Ui.moneyPrompt(
+              context,
+              title: 'Monthly amount — $name',
+            );
+            if (amount == null) return;
+            await store.addMonthlyShopExpense(name: name, amount: amount);
+            if (context.mounted) {
+              Ui.snack(context, 'Monthly shop expense added — $name.');
+            }
+          },
+          tooltip: 'Add monthly shop expense',
           child: const Icon(Icons.add),
         ),
       ),
@@ -653,8 +1035,26 @@ class VendorsPage extends StatelessWidget {
                     leading: const Icon(Icons.store),
                     title: Text(v['name'] as String? ?? ''),
                     subtitle: Text(v['phone'] as String? ?? ''),
-                    trailing: Text(
-                      'Balance ${rs((v['balance'] as num?)?.toDouble() ?? 0)}',
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'Balance ${rs((v['balance'] as num?)?.toDouble() ?? 0)}',
+                        ),
+                        IconButton(
+                          icon: const Icon(
+                            Icons.delete_outline,
+                            color: Colors.red,
+                          ),
+                          tooltip: 'Delete',
+                          onPressed: () => confirmDeleteRecord(
+                            context,
+                            store,
+                            'vendors',
+                            v['id'] as String,
+                          ),
+                        ),
+                      ],
                     ),
                     onTap: () async {
                       final amt = await Ui.moneyPrompt(
@@ -696,6 +1096,12 @@ class VendorsPage extends StatelessWidget {
 // Printing — editable rate card + quick sale + jobs list
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Printing — HISTORY ONLY (v16 port). No form, no rate card, no
+// Add/Save print button here: prices live in the Services List
+// (Printing category) and a new print sale starts from New Sale.
+// ---------------------------------------------------------------------------
+
 class PrintingPage extends StatefulWidget {
   const PrintingPage({super.key, this.store});
 
@@ -711,13 +1117,36 @@ class PrintingPage extends StatefulWidget {
 class _PrintingPageState extends State<PrintingPage> {
   // Phase 4.1 — date filter for the daily summary + jobs list.
   DateTime _date = DateTime.now();
+  String _q = '';
+  String _groupFilter = 'All';
 
   @override
   Widget build(BuildContext context) {
     final store = widget.store ?? _store(context);
     final dateKey = Ui.dateKeyOf(_date);
-    final card = store.printRateCard;
-    final jobs = store.rowsOn('printing', dateKey);
+    final allJobs = store.rowsOn('printing', dateKey);
+    final total = allJobs.fold(
+      0.0,
+      (a, j) => a + ((j['amount'] as num?)?.toDouble() ?? 0),
+    );
+    final pendingCount = allJobs
+        .where((j) => (j['status'] as String?) == 'Pending')
+        .length;
+    final q = _q.toLowerCase();
+    final jobs = allJobs.where((j) {
+      if (_groupFilter != 'All') {
+        final g = store.printGroupOf(
+          (j['ptype'] as String?) ?? (j['desc'] as String?) ?? '',
+        );
+        if (g != _groupFilter) return false;
+      }
+      if (q.isEmpty) return true;
+      final hay =
+          '${j['desc'] ?? ''} ${j['customer'] ?? ''} '
+                  '${j['ptype'] ?? ''}'
+              .toLowerCase();
+      return hay.contains(q);
+    }).toList();
     return StorePage(
       store: store,
       child: Scaffold(
@@ -732,150 +1161,117 @@ class _PrintingPageState extends State<PrintingPage> {
                 onPick: (d) => setState(() => _date = d),
               ),
             ),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
               child: Text(
-                'Rate card (tap a rate to edit)',
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
-            ),
-            const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 16),
-              child: Text(
-                '"Large" means a large quantity — 6+ pages — not paper size. '
-                'Changing a rate changes future bills only; old bills keep '
-                'their saved total.',
-                style: TextStyle(color: ShopTheme.muted, fontSize: 12),
-              ),
-            ),
-            // Tiered A4 rates (editable in Settings → Printing Rates too).
-            ListTile(
-              leading: const Icon(Icons.print),
-              title: const Text('B/W A4'),
-              subtitle: const Text('Tiered: pages 1–5, then 6+'),
-              trailing: Text(
-                'Rs ${card.bwTier1.toStringAsFixed(0)} · Rs ${card.bwTier2.toStringAsFixed(0)}',
+                'Printing — ${Ui.isTodayKey(dateKey) ? 'Today' : Ui.displayDate(dateKey)}: '
+                '${rs(total)} · ${allJobs.length} jobs · '
+                'Pending $pendingCount',
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
-              onTap: () => _editTieredRates(context, store),
             ),
-            ListTile(
-              leading: const Icon(Icons.print),
-              title: const Text('Colour A4'),
-              subtitle: const Text('Tiered: pages 1–5, then 6+'),
-              trailing: Text(
-                'Rs ${card.colourTier1.toStringAsFixed(0)} · Rs ${card.colourTier2.toStringAsFixed(0)}',
-                style: const TextStyle(fontWeight: FontWeight.bold),
-              ),
-              onTap: () => _editTieredRates(context, store),
-            ),
-            ...kPrintTypes
-                .where((t) => printKindForType(t) == null)
-                .map(
-                  (t) => ListTile(
-                    leading: const Icon(Icons.print),
-                    title: Text(t),
-                    trailing: Text(
-                      rs((store.printRates[t] as num?)?.toDouble() ?? 0),
-                      style: const TextStyle(fontWeight: FontWeight.bold),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'Prices from Services List — B&W Rs 20/page · '
+                      'Colour Rs 30/page · Total = Pages × Rate.',
+                      style: TextStyle(color: ShopTheme.muted, fontSize: 12),
                     ),
-                    onTap: () async {
-                      final rate = await Ui.moneyPrompt(
-                        context,
-                        title: 'Rate — $t',
-                        initial: (store.printRates[t] as num?)?.toDouble() ?? 0,
-                      );
-                      if (rate == null) return;
-                      store.printRates[t] = rate;
-                      await store.saveProfile();
-                    },
                   ),
+                  TextButton(
+                    onPressed: () => pushStorePage(
+                      context,
+                      store,
+                      _TabPageWrapLite(
+                        title: 'Services',
+                        store: store,
+                        child: ServicesScreen(store: store),
+                      ),
+                    ),
+                    child: const Text('Edit in Services List'),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: () => pushStorePage(
+                    context,
+                    store,
+                    InvoicePage(store: store, startWithPrint: true),
+                  ),
+                  icon: const Icon(Icons.add),
+                  label: const Text('+ New Print Sale'),
                 ),
-            const Divider(),
-            // Phase 4 — daily printing summary: Quick (small) vs Linked.
-            Builder(
-              builder: (_) {
-                final split = printingDaySplit(jobs);
-                return Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Printing — ${Ui.displayDate(dateKey)}',
-                          style: const TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                        const SizedBox(height: 4),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text('Quick / small (${split.smallCount} jobs)'),
-                            Text(rs(split.smallTotal)),
-                          ],
-                        ),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text('Linked (${split.linkedCount} jobs)'),
-                            Text(rs(split.linkedTotal)),
-                          ],
-                        ),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              'Total ${Ui.displayDate(dateKey)}',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            Text(
-                              rs(split.smallTotal + split.linkedTotal),
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: TextField(
+                onChanged: (v) => setState(() => _q = v),
+                decoration: Ui.dec(
+                  'Search printing jobs…',
+                  hint: 'Type, customer, or date',
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: Wrap(
+                spacing: 8,
+                children: [
+                  for (final f in ['All', 'Photo', 'Colour', 'B&W'])
+                    ChoiceChip(
+                      label: Text(f),
+                      selected: _groupFilter == f,
+                      onSelected: (_) => setState(() => _groupFilter = f),
                     ),
-                  ),
-                );
-              },
+                ],
+              ),
             ),
             const Padding(
-              padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
+              padding: EdgeInsets.fromLTRB(16, 12, 16, 4),
               child: Text(
                 'Printing jobs',
                 style: TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
             if (jobs.isEmpty)
-              Ui.empty('No printing jobs on this date')
+              Ui.empty(
+                _q.isEmpty && _groupFilter == 'All'
+                    ? 'No printing jobs on this date'
+                    : 'No printing jobs match this filter on this date.',
+              )
             else
               ...jobs.map((j) {
                 final linked = (j['kind'] as String?) == 'linked';
                 final pending = (j['status'] as String?) == 'Pending';
                 final phone = (j['phone'] as String?) ?? '';
                 final amount = (j['amount'] as num?)?.toDouble() ?? 0;
+                final pages = (j['pages'] as num?)?.toInt() ?? 0;
+                final rate = pages > 0 ? amount / pages : 0.0;
+                final type =
+                    (j['ptype'] as String?) ?? (j['desc'] as String?) ?? '';
                 return ListTile(
                   title: Text(j['desc'] as String? ?? ''),
                   subtitle: Text(
-                    [
-                      if ((j['source'] as String? ?? '').isNotEmpty)
-                        j['source'] as String,
-                      if ((j['breakdown'] as String? ?? '').isNotEmpty)
-                        j['breakdown'] as String,
-                      '${j['customer'] ?? ''} · ${j['date'] ?? ''}'
-                          '${linked ? ' · ${pending ? 'Pending' : 'Done'}' : ''}',
-                    ].join('\n'),
+                    'Type: $type · Pages: $pages · Rate: ${rs(rate)} · '
+                    'Customer: ${(j['customer'] as String?)?.isNotEmpty == true ? j['customer'] : 'Walk-in'} · '
+                    'Status: ${j['status'] ?? 'Done'} · ${j['date'] ?? ''}',
                   ),
-                  isThreeLine: (j['breakdown'] as String? ?? '').isNotEmpty,
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(rs(amount)),
+                      Text(
+                        rs(amount),
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
                       if (linked && pending)
                         TextButton(
                           onPressed: () async {
@@ -891,345 +1287,47 @@ class _PrintingPageState extends State<PrintingPage> {
                           },
                           child: const Text('Done + WhatsApp'),
                         ),
+                      IconButton(
+                        icon: const Icon(
+                          Icons.delete_outline,
+                          color: Colors.red,
+                        ),
+                        tooltip: 'Delete',
+                        onPressed: () => confirmDeleteRecord(
+                          context,
+                          store,
+                          'printing',
+                          j['id'] as String,
+                        ),
+                      ),
                     ],
                   ),
                 );
               }),
           ],
         ),
-        floatingActionButton: FloatingActionButton(
-          onPressed: () async {
-            await showDialog<void>(
-              context: context,
-              builder: (ctx) => _PrintJobDialog(store: store),
-            );
-          },
-          tooltip: 'Quick print sale',
-          child: const Icon(Icons.add),
-        ),
       ),
     );
-  }
-
-  /// Edit the four tiered A4 rates (B&W 1–5 / 6+, Colour 1–5 / 6+).
-  Future<void> _editTieredRates(BuildContext context, ShopStore store) async {
-    final card = store.printRateCard;
-    final bw1 = TextEditingController(text: card.bwTier1.toStringAsFixed(0));
-    final bw2 = TextEditingController(text: card.bwTier2.toStringAsFixed(0));
-    final c1 = TextEditingController(text: card.colourTier1.toStringAsFixed(0));
-    final c2 = TextEditingController(text: card.colourTier2.toStringAsFixed(0));
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Printing rates — A4'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-              '"Large" = 6+ pages, not paper size.',
-              style: TextStyle(color: ShopTheme.muted, fontSize: 12),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: bw1,
-              keyboardType: TextInputType.number,
-              decoration: Ui.dec('B/W — pages 1–5 (Rs/page)'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: bw2,
-              keyboardType: TextInputType.number,
-              decoration: Ui.dec('B/W — pages 6+ (Rs/page)'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: c1,
-              keyboardType: TextInputType.number,
-              decoration: Ui.dec('Colour — pages 1–5 (Rs/page)'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: c2,
-              keyboardType: TextInputType.number,
-              decoration: Ui.dec('Colour — pages 6+ (Rs/page)'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    store.printRateCard = PrintRateCard(
-      bwTier1: double.tryParse(bw1.text) ?? card.bwTier1,
-      bwTier2: double.tryParse(bw2.text) ?? card.bwTier2,
-      colourTier1: double.tryParse(c1.text) ?? card.colourTier1,
-      colourTier2: double.tryParse(c2.text) ?? card.colourTier2,
-    );
-    await store.saveProfile();
-    if (context.mounted) Ui.snack(context, 'Printing rates saved.');
   }
 }
 
-/// Quick print sale dialog: type, pages, "Same rate for all pages" flat
-/// switch, source (WhatsApp / Walk-in / USB), live total + breakdown.
-/// B/W A4 and Colour A4 are tiered; other types are priced per unit from
-/// the legacy rate card. WhatsApp jobs cost at least Rs 20.
-class _PrintJobDialog extends StatefulWidget {
-  const _PrintJobDialog({required this.store});
+/// Minimal AppBar wrapper so a bottom-nav tab screen (Services) can be
+/// pushed as a page from the Printing history note.
+class _TabPageWrapLite extends StatelessWidget {
+  const _TabPageWrapLite({
+    required this.title,
+    required this.store,
+    required this.child,
+  });
+  final String title;
   final ShopStore store;
+  final Widget child;
 
   @override
-  State<_PrintJobDialog> createState() => _PrintJobDialogState();
-}
-
-class _PrintJobDialogState extends State<_PrintJobDialog> {
-  String _type = 'B/W A4';
-  int _pages = 1;
-  bool _flatRate = false;
-  PrintSource _source = PrintSource.walkIn;
-  final _pagesCtrl = TextEditingController(text: '1');
-  // Phase 4 — Linked Print (big job): name + phone required, Pending →
-  // Done with one-tap WhatsApp. Unticked = Quick Print (small / unknown
-  // customer): type + pages + amount only, no name.
-  bool _linkCustomer = false;
-  final _customer = TextEditingController();
-  final _phone = TextEditingController();
-  String _payment = 'Cash';
-
-  ShopStore get store => widget.store;
-
-  PrintKind? get _kind => printKindForType(_type);
-
-  PrintPrice? get _price {
-    final kind = _kind;
-    if (kind == null) return null;
-    return computePrintPrice(
-      kind: kind,
-      pages: _pages,
-      flatRate: _flatRate,
-      rates: store.printRateCard,
-      source: _source,
-    );
-  }
-
-  double get _total {
-    final p = _price;
-    if (p != null) return p.total;
-    // Other types (Photocopy / Photo / Scanning / ID Card): stored rate
-    // when set, otherwise the B&W rate — no fixed rate invented.
-    return otherPrintRate(
-          type: _type,
-          storedRates: store.printRates,
-          bwTier1: store.printRateCard.bwTier1,
-        ) *
-        _pages;
-  }
-
-  @override
-  void dispose() {
-    _pagesCtrl.dispose();
-    _customer.dispose();
-    _phone.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final price = _price;
-    // Live example on the form (B&W 8 pages): tiered Rs 130, flat Rs 160.
-    final example = computePrintPrice(
-      kind: PrintKind.bw,
-      pages: 8,
-      flatRate: false,
-      rates: store.printRateCard,
-    );
-    final exampleFlat = computePrintPrice(
-      kind: PrintKind.bw,
-      pages: 8,
-      flatRate: true,
-      rates: store.printRateCard,
-    );
-    return AlertDialog(
-      title: const Text('Quick print sale'),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            DropdownButtonFormField<String>(
-              initialValue: _type,
-              decoration: Ui.dec('Printing type'),
-              items: [
-                for (final t in kPrintTypes)
-                  DropdownMenuItem(value: t, child: Text(t)),
-              ],
-              onChanged: (v) => setState(() => _type = v ?? 'B/W A4'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _pagesCtrl,
-              keyboardType: TextInputType.number,
-              decoration: Ui.dec('Pages / Quantity'),
-              onChanged: (v) => setState(() => _pages = int.tryParse(v) ?? 0),
-            ),
-            if (_kind != null)
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Same rate for all pages'),
-                subtitle: const Text(
-                  'OFF = tiered (first 5 pages at tier 1, rest at tier 2). '
-                  'ON = every page at the first-tier rate.',
-                ),
-                value: _flatRate,
-                onChanged: (v) => setState(() => _flatRate = v),
-              ),
-            DropdownButtonFormField<PrintSource>(
-              initialValue: _source,
-              decoration: Ui.dec('Source'),
-              items: [
-                for (final s in PrintSource.values)
-                  DropdownMenuItem(value: s, child: Text(s.label)),
-              ],
-              onChanged: (v) =>
-                  setState(() => _source = v ?? PrintSource.walkIn),
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Link this customer (big job)'),
-              subtitle: const Text(
-                'ON = linked print: name + phone required, job stays '
-                'Pending until Done (then one-tap WhatsApp). OFF = quick '
-                'print: no name, counted in today\'s small total.',
-              ),
-              value: _linkCustomer,
-              onChanged: (v) => setState(() => _linkCustomer = v),
-            ),
-            if (_linkCustomer) ...[
-              LinkCustomerField(nameCtrl: _customer, phoneCtrl: _phone),
-              const SizedBox(height: 8),
-              DropdownButtonFormField<String>(
-                initialValue: _payment,
-                decoration: Ui.dec('Payment'),
-                items: const [
-                  DropdownMenuItem(value: 'Cash', child: Text('Cash')),
-                  DropdownMenuItem(
-                    value: 'Udhar',
-                    child: Text('Udhar (Balance Due up)'),
-                  ),
-                ],
-                onChanged: (v) => setState(() => _payment = v ?? 'Cash'),
-              ),
-            ],
-            const SizedBox(height: 12),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: ShopTheme.navy.withValues(alpha: .08),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Total: ${rs(_total)}',
-                    style: const TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  if (price != null) ...price.lines.map((l) => Text(l)),
-                  if (_kind == null)
-                    Text(
-                      '${rs((store.printRates[_type] as num?)?.toDouble() ?? 0)} × $_pages',
-                    ),
-                  if (_source == PrintSource.whatsapp)
-                    const Text(
-                      'Minimum charge Rs 20 per WhatsApp print job.',
-                      style: TextStyle(color: ShopTheme.muted, fontSize: 12),
-                    ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Example — B/W 8 pages: tiered ${rs(example.total)} '
-                    '(${example.lines.join(', ')}), '
-                    'flat ${rs(exampleFlat.total)}.',
-                    style: const TextStyle(
-                      color: ShopTheme.muted,
-                      fontSize: 12,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: _pages <= 0
-              ? null
-              : () async {
-                  final amount = _total;
-                  final breakdown = price?.lines.join('  ·  ') ?? '';
-                  if (_linkCustomer &&
-                      (_customer.text.trim().isEmpty ||
-                          _phone.text.trim().isEmpty)) {
-                    Ui.snack(
-                      context,
-                      'Linked print needs a customer name AND phone.',
-                    );
-                    return;
-                  }
-                  if (_linkCustomer) {
-                    await store.linkedPrint(
-                      type: _type,
-                      pages: _pages,
-                      amount: amount,
-                      source: _source.label,
-                      flatRate: _flatRate,
-                      customer: _customer.text.trim(),
-                      phone: _phone.text.trim(),
-                      breakdown: breakdown,
-                      payment: _payment,
-                    );
-                  } else {
-                    await store.quickPrint(
-                      type: _type,
-                      pages: _pages,
-                      amount: amount,
-                      source: _source.label,
-                      flatRate: _flatRate,
-                      breakdown: breakdown,
-                    );
-                  }
-                  if (context.mounted) {
-                    Navigator.pop(context);
-                    Ui.snack(
-                      context,
-                      _linkCustomer
-                          ? 'Linked print saved — Pending (Rs ${amount.toStringAsFixed(0)}).'
-                          : 'Printing sale saved — ${rs(amount)}.',
-                    );
-                  }
-                },
-          child: const Text('Save sale'),
-        ),
-      ],
-    );
-  }
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: Text(title)),
+    body: child,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1397,14 +1495,34 @@ class _OnlinePageState extends State<OnlinePage> {
                         .col('onlineAccounts')
                         .map(
                           (a) => Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
-                              Text(a['name'] as String? ?? ''),
+                              Expanded(child: Text(a['name'] as String? ?? '')),
                               Text(
                                 rs((a['balance'] as num?)?.toDouble() ?? 0),
                                 style: const TextStyle(
                                   fontWeight: FontWeight.bold,
                                 ),
+                              ),
+                              const SizedBox(width: 4),
+                              TextButton(
+                                onPressed: () async {
+                                  final name = a['name'] as String? ?? '';
+                                  final v = await Ui.moneyPrompt(
+                                    context,
+                                    title: 'Set balance — $name',
+                                    initial:
+                                        (a['balance'] as num?)?.toDouble() ?? 0,
+                                  );
+                                  if (v == null) return;
+                                  await store.setOnlineBalance(name, v);
+                                  if (context.mounted) {
+                                    Ui.snack(
+                                      context,
+                                      '$name balance set to ${rs(v)}.',
+                                    );
+                                  }
+                                },
+                                child: const Text('Set balance'),
                               ),
                             ],
                           ),
@@ -1504,16 +1622,34 @@ class _OnlinePageState extends State<OnlinePage> {
                   leading: const Icon(Icons.account_balance),
                   title: Text('${t['provider'] ?? ''} ${t['type'] ?? ''}'),
                   subtitle: Text('${t['customer'] ?? ''} · ${t['date'] ?? ''}'),
-                  trailing: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.end,
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(rs((t['amount'] as num?)?.toDouble() ?? 0)),
-                      Text(
-                        'Profit ${rs((t['commission'] as num?)?.toDouble() ?? 0)}',
-                        style: const TextStyle(
-                          color: ShopTheme.green,
-                          fontSize: 12,
+                      Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(rs((t['amount'] as num?)?.toDouble() ?? 0)),
+                          Text(
+                            'Profit ${rs((t['commission'] as num?)?.toDouble() ?? 0)}',
+                            style: const TextStyle(
+                              color: ShopTheme.green,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ),
+                      IconButton(
+                        icon: const Icon(
+                          Icons.delete_outline,
+                          color: Colors.red,
+                        ),
+                        tooltip: 'Delete',
+                        onPressed: () => confirmDeleteRecord(
+                          context,
+                          store,
+                          'etxns',
+                          t['id'] as String,
                         ),
                       ),
                     ],
@@ -1863,10 +1999,6 @@ class _SettingsPageState extends State<SettingsPage> {
   late TextEditingController _address;
   late TextEditingController _phone;
   late TextEditingController _tagline;
-  late TextEditingController _bw1;
-  late TextEditingController _bw2;
-  late TextEditingController _c1;
-  late TextEditingController _c2;
 
   @override
   void didChangeDependencies() {
@@ -1877,11 +2009,6 @@ class _SettingsPageState extends State<SettingsPage> {
     _address = TextEditingController(text: p['address'] as String? ?? '');
     _phone = TextEditingController(text: p['phone'] as String? ?? '');
     _tagline = TextEditingController(text: p['tagline'] as String? ?? '');
-    final card = store.printRateCard;
-    _bw1 = TextEditingController(text: card.bwTier1.toStringAsFixed(0));
-    _bw2 = TextEditingController(text: card.bwTier2.toStringAsFixed(0));
-    _c1 = TextEditingController(text: card.colourTier1.toStringAsFixed(0));
-    _c2 = TextEditingController(text: card.colourTier2.toStringAsFixed(0));
   }
 
   @override
@@ -1903,17 +2030,30 @@ class _SettingsPageState extends State<SettingsPage> {
             const SizedBox(height: 8),
             TextField(controller: _address, decoration: Ui.dec('Address')),
             const SizedBox(height: 8),
-            TextField(
-              controller: _phone,
-              keyboardType: TextInputType.phone,
-              decoration: Ui.dec('Phone'),
-            ),
+            // The shop's own phone number hides here too when the eye
+            // toggle in the AppBar is on (profile 'hideContact').
+            if (store.profile['hideContact'] == true)
+              const ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(Icons.visibility_off),
+                title: Text('Phone number hidden'),
+                subtitle: Text(
+                  'Tap the 👁 icon in the top bar to show it again.',
+                ),
+              )
+            else
+              TextField(
+                controller: _phone,
+                keyboardType: TextInputType.phone,
+                decoration: Ui.dec('Phone'),
+              ),
             const SizedBox(height: 8),
             TextField(controller: _tagline, decoration: Ui.dec('Tagline')),
             const SizedBox(height: 12),
             FilledButton(
               onPressed: () async {
                 store.profile = {
+                  ...store.profile,
                   'name': _name.text.trim(),
                   'address': _address.text.trim(),
                   'phone': _phone.text.trim(),
@@ -1925,78 +2065,33 @@ class _SettingsPageState extends State<SettingsPage> {
               child: const Text('Save profile'),
             ),
             const Divider(height: 32),
-            const Text(
-              'Printing Rates — A4 (Rs per page)',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
+            const Text('Font', style: TextStyle(fontWeight: FontWeight.bold)),
             const SizedBox(height: 4),
             const Text(
-              '"Large" means a large quantity — 6+ pages — not paper size. '
-              'Changing a rate changes future bills only; old bills keep '
-              'their saved total.',
+              'Applies app-wide immediately. No font files are bundled, '
+              'so Poppins, Syne, Outfit and Inter fall back to the system '
+              'font on a device without them — that is expected.',
               style: TextStyle(color: ShopTheme.muted, fontSize: 12),
             ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _bw1,
-                    keyboardType: TextInputType.number,
-                    decoration: Ui.dec('B/W — pages 1–5'),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: TextField(
-                    controller: _bw2,
-                    keyboardType: TextInputType.number,
-                    decoration: Ui.dec('B/W — pages 6+'),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _c1,
-                    keyboardType: TextInputType.number,
-                    decoration: Ui.dec('Colour — pages 1–5'),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: TextField(
-                    controller: _c2,
-                    keyboardType: TextInputType.number,
-                    decoration: Ui.dec('Colour — pages 6+'),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Text(
-              'Example — B/W 8 pages: tiered ${rs(computePrintPrice(kind: PrintKind.bw, pages: 8, flatRate: false, rates: store.printRateCard).total)}, '
-              'flat ${rs(computePrintPrice(kind: PrintKind.bw, pages: 8, flatRate: true, rates: store.printRateCard).total)}. '
-              'WhatsApp print jobs cost at least Rs 20.',
-              style: const TextStyle(color: ShopTheme.muted, fontSize: 12),
-            ),
-            const SizedBox(height: 12),
-            FilledButton(
-              onPressed: () async {
-                final card = store.printRateCard;
-                store.printRateCard = PrintRateCard(
-                  bwTier1: double.tryParse(_bw1.text) ?? card.bwTier1,
-                  bwTier2: double.tryParse(_bw2.text) ?? card.bwTier2,
-                  colourTier1: double.tryParse(_c1.text) ?? card.colourTier1,
-                  colourTier2: double.tryParse(_c2.text) ?? card.colourTier2,
-                );
-                await store.saveProfile();
-                if (mounted) Ui.snack(context, 'Printing rates saved.');
+            RadioGroup<String>(
+              groupValue: store.fontFamily,
+              onChanged: (v) async {
+                if (v == null) return;
+                await store.setFontFamily(v);
+                ShopTheme.fontFamilyNotifier.value = v;
+                setState(() {});
               },
-              child: const Text('Save printing rates'),
+              child: Column(
+                children: [
+                  ...ShopTheme.fontOptions.map(
+                    (f) => RadioListTile<String>(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(f == 'Poppins' ? 'Poppins (default)' : f),
+                      value: f,
+                    ),
+                  ),
+                ],
+              ),
             ),
             const Divider(height: 32),
             const Text(
@@ -2020,15 +2115,15 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             const Divider(height: 32),
             const Text(
-              'Money — opening balances (set once at the start)',
+              'Set balance',
               style: TextStyle(fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 4),
             const Text(
-              'All openings start at Rs 0 — nothing is invented. These ARE '
-              'the live balances until money moves: set the cash in the '
-              'drawer, the load each company owes you, and each online '
-              'account balance here.',
+              'All balances start at Rs 0 — nothing is invented. Tap a '
+              'row to set the cash in the drawer, the load each company '
+              'owes you, or an online account balance. These ARE the live '
+              'balances until money moves.',
               style: TextStyle(color: ShopTheme.muted, fontSize: 12),
             ),
             ListTile(
@@ -2044,8 +2139,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   initial: store.cashBalance,
                 );
                 if (v == null) return;
-                store.money['cashBalance'] = v;
-                await store.saveProfile();
+                await store.setCashBalance(v);
                 setState(() {});
               },
             ),
@@ -2062,8 +2156,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   initial: store.cashOpening,
                 );
                 if (v == null) return;
-                store.money['cashOpening'] = v;
-                await store.saveProfile();
+                await store.setCashOpening(v);
                 setState(() {});
               },
             ),
@@ -2081,12 +2174,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     initial: store.loadBalance(c),
                   );
                   if (v == null) return;
-                  final balances = Map<String, dynamic>.from(
-                    (store.money['loadBalances'] as Map?) ?? {},
-                  );
-                  balances[c] = v;
-                  store.money['loadBalances'] = balances;
-                  await store.saveProfile();
+                  await store.setLoadBalance(c, v);
                   setState(() {});
                 },
               ),
@@ -2101,16 +2189,14 @@ class _SettingsPageState extends State<SettingsPage> {
                       style: const TextStyle(fontWeight: FontWeight.bold),
                     ),
                     onTap: () async {
+                      final name = a['name'] as String? ?? '';
                       final v = await Ui.moneyPrompt(
                         context,
-                        title: 'Online balance — ${a['name']}',
+                        title: 'Set balance — $name',
                         initial: (a['balance'] as num?)?.toDouble() ?? 0,
                       );
                       if (v == null) return;
-                      await store.update('onlineAccounts', a['id'] as String, {
-                        'balance': v,
-                        'opening': v,
-                      });
+                      await store.setOnlineBalance(name, v);
                       setState(() {});
                     },
                   ),

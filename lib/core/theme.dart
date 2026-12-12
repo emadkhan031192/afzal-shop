@@ -10,34 +10,60 @@ class ShopTheme {
   static const ink = Color(0xFF1C1B2E);
   static const muted = Color(0xFF6B7280);
 
-  static ThemeData theme = ThemeData(
-    useMaterial3: true,
-    colorScheme: ColorScheme.fromSeed(
-      seedColor: navy,
-      primary: navy,
-      secondary: green,
-      tertiary: orange,
-    ),
-    scaffoldBackgroundColor: bg,
-    appBarTheme: const AppBarTheme(
-      backgroundColor: navy,
-      foregroundColor: Colors.white,
-      centerTitle: false,
-    ),
-    cardTheme: const CardThemeData(
-      color: card,
-      elevation: 1,
-      margin: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-    ),
-    floatingActionButtonTheme: const FloatingActionButtonThemeData(
-      backgroundColor: green,
-      foregroundColor: Colors.white,
-    ),
-    inputDecorationTheme: InputDecorationTheme(
-      border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-    ),
+  /// Font options offered in Settings → Font. 'System' means the
+  /// platform default (no family set). No font files are bundled in
+  /// pubspec, so Poppins / Syne / Outfit / Inter fall back to the
+  /// system font on a device without them — that is expected.
+  static const fontOptions = ['Poppins', 'Syne', 'Outfit', 'Inter', 'System'];
+  static const defaultFontFamily = 'Poppins';
+
+  /// Live font choice. [MyApp] rebuilds its MaterialApp from this;
+  /// the shop shell syncs it from `store.fontFamily` and Settings
+  /// updates it when the user picks a font.
+  static final ValueNotifier<String> fontFamilyNotifier = ValueNotifier<String>(
+    defaultFontFamily,
   );
+
+  /// Theme for one font choice. 'System' (or anything unknown) maps to
+  /// a null family — the platform default. Only the family changes;
+  /// sizes and layout stay exactly as they were.
+  static ThemeData themeFor(String fontFamily) {
+    final family = fontFamily == 'System' ? null : fontFamily;
+    return ThemeData(
+      useMaterial3: true,
+      fontFamily: family,
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: navy,
+        primary: navy,
+        secondary: green,
+        tertiary: orange,
+      ),
+      scaffoldBackgroundColor: bg,
+      appBarTheme: const AppBarTheme(
+        backgroundColor: navy,
+        foregroundColor: Colors.white,
+        centerTitle: false,
+      ),
+      cardTheme: const CardThemeData(
+        color: card,
+        elevation: 1,
+        margin: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      ),
+      floatingActionButtonTheme: const FloatingActionButtonThemeData(
+        backgroundColor: green,
+        foregroundColor: Colors.white,
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: 10,
+        ),
+      ),
+    );
+  }
+
+  static ThemeData theme = themeFor(defaultFontFamily);
 }
 
 /// Small shared UI helpers.

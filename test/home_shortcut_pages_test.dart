@@ -162,4 +162,131 @@ void main() {
       'Shop profile (shown on invoices & Thank You cards)',
     );
   });
+
+  testWidgets('Dashboard shows 4 action buttons + view toggle', (tester) async {
+    await pumpShell(tester);
+    expect(find.widgetWithText(FilledButton, '+ New Sale'), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, 'Print'), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, 'Load'), findsOneWidget);
+    expect(find.text('Send'), findsWidgets);
+    expect(find.text('Current'), findsOneWidget);
+    expect(find.text('With expenses'), findsOneWidget);
+    expect(find.text('PRIMARY TOTAL'), findsOneWidget);
+    for (final label in [
+      'Cash in Shop',
+      'Load Balance',
+      'Online Accounts',
+      'Primary Profit (before shop expense)',
+      'Profit after expenses',
+      'Shop expenses this month',
+      'By category',
+      'Needs attention',
+      // 'All clear' lives inside the Needs attention card, above the
+      // Recent invoices card — keep the loop in physical top-to-bottom
+      // order: scrollUntilVisible only scrolls down, never back up.
+      'All clear',
+      'Recent invoices',
+      'Revenue Overview — last 7 days',
+      'By Source — today',
+    ]) {
+      await tester.scrollUntilVisible(
+        find.textContaining(label),
+        300,
+        scrollable: find
+            .descendant(
+              of: find.byType(HomeScreen),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining(label), findsWidgets);
+    }
+    // "With expenses" view shows the maths line (all zeros in demo).
+    // Drag the list back to the top first — the toggle row scrolled off,
+    // and scrollUntilVisible only scrolls down, never back up.
+    await tester.drag(
+      find
+          .descendant(
+            of: find.byType(HomeScreen),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+      const Offset(0, 3000),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('With expenses'));
+    await tester.pumpAndSettle();
+    expect(find.text('TOTAL AFTER EXPENSES'), findsOneWidget);
+    expect(find.textContaining('expenses ='), findsOneWidget);
+  });
+
+  testWidgets('Dashboard Print button opens Printing history', (tester) async {
+    await pumpShell(tester);
+    await tester.tap(find.widgetWithText(FilledButton, 'Print'));
+    await tester.pumpAndSettle();
+    expect(find.text('Printing jobs'), findsOneWidget);
+    expect(find.text('+ New Print Sale'), findsOneWidget);
+    expect(find.text('No printing jobs on this date'), findsOneWidget);
+  });
+
+  testWidgets('Dashboard Load button opens LoadPage', (tester) async {
+    await pumpShell(tester);
+    await tester.tap(find.widgetWithText(FilledButton, 'Load'));
+    await tester.pumpAndSettle();
+    expect(find.text('Sell Load — end of day, ONE entry'), findsWidgets);
+  });
+
+  testWidgets('Dashboard Send button opens Online Accounts', (tester) async {
+    await pumpShell(tester);
+    await tester.tap(find.text('Send'));
+    await tester.pumpAndSettle();
+    expect(find.text('Total online'), findsOneWidget);
+  });
+
+  testWidgets('Dashboard + New Sale opens InvoicePage with Quick Sale tab', (
+    tester,
+  ) async {
+    await pumpShell(tester);
+    await tester.tap(find.widgetWithText(FilledButton, '+ New Sale'));
+    await tester.pumpAndSettle();
+    expect(find.text('New Sale — Invoice'), findsOneWidget);
+    expect(find.text('Quick Sale'), findsOneWidget);
+    await tester.tap(find.text('Quick Sale'));
+    await tester.pumpAndSettle();
+    expect(find.text('Services'), findsWidgets);
+    expect(find.text('Printing'), findsWidgets);
+    expect(find.text('Transactions'), findsWidgets);
+    expect(find.text('Load'), findsWidgets);
+  });
+
+  testWidgets('Expenses shortcut opens Monthly Shop Expenses page', (
+    tester,
+  ) async {
+    await pumpShell(tester);
+    await openShortcut(
+      tester,
+      'Expenses',
+      'Shop Expenses — Monthly',
+      stay: true,
+    );
+    await tester.tap(find.text('Shop Expenses — Monthly'));
+    await tester.pumpAndSettle();
+    expect(find.text('Shop Expenses — Monthly'), findsWidgets);
+    expect(find.textContaining('No monthly shop expenses yet'), findsOneWidget);
+  });
+
+  testWidgets('Home shortcut Printing opens Printing history page', (
+    tester,
+  ) async {
+    await pumpShell(tester);
+    await openShortcut(tester, 'Printing', 'Printing jobs');
+  });
+
+  testWidgets('Home shortcut Online Txns opens Online Transactions page', (
+    tester,
+  ) async {
+    await pumpShell(tester);
+    await openShortcut(tester, 'Online Txns', 'Account balances');
+  });
 }

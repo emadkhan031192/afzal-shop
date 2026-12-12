@@ -18,8 +18,9 @@
 /// ONLINE ACCOUNTS (Easypaisa / JazzCash / UBL / Bank of Khyber + any
 /// account the user adds in Settings):
 /// * Send: linked account −Amount, Cash +Amount+Fee, Profit +Fee.
-/// * Withdraw: linked account +Amount, Cash −(Amount+Fee), Profit +Fee.
-/// * Deposit / Cash In: linked account +Amount, Cash −Amount, no fee.
+/// * Withdraw: linked account +Amount, Cash −(Amount−Fee), Profit +Fee.
+///   (Money lands in the shop account; the shop hands the customer the
+///   amount minus the fee it keeps.)
 /// * ONLY the linked account ever moves. Fee default Rs 10 / Rs 1,000
 ///   send, Rs 20 / Rs 1,000 withdraw (same for UBL / Bank of Khyber),
 ///   editable in Settings.
@@ -184,7 +185,7 @@ double onlineFeeFor(double amount, double ratePer1000) {
 /// * Send: account −amount, cash +(amount + fee), profit +fee.
 ///   (The shop sends from its account; the customer hands over the amount
 ///   plus the fee in cash.)
-/// * Withdraw: account +amount, cash −(amount + fee), profit +fee.
+/// * Withdraw: account +amount, cash −(amount − fee), profit +fee.
 ///   (Money lands in the shop account; the shop hands the customer cash.)
 /// * Deposit / Cash In: account +amount, cash −amount, no fee, no profit.
 ({double accountDelta, double cashDelta, double profitDelta}) onlineTxnEffects({
@@ -196,11 +197,7 @@ double onlineFeeFor(double amount, double ratePer1000) {
     case 'send':
       return (accountDelta: -amount, cashDelta: amount + fee, profitDelta: fee);
     case 'withdraw':
-      return (
-        accountDelta: amount,
-        cashDelta: -(amount + fee),
-        profitDelta: fee,
-      );
+      return (accountDelta: amount, cashDelta: fee - amount, profitDelta: fee);
     case 'deposit':
       return (accountDelta: amount, cashDelta: -amount, profitDelta: 0);
     default:
@@ -230,27 +227,81 @@ int nextInvoiceSeq(Iterable<String> todaysNumbers, String dateKey) {
   return max + 1;
 }
 
-/// One mixed-invoice line: stock / printing / service. Load and Online are
-/// NEVER invoice lines — they have their own screens.
+/// One mixed-invoice line: stock / printing / service / online / recharge.
+/// Load and Online used to be invoice lines only on their own screens;
+/// an invoice may now carry them too (online Send / recharge lines post
+/// money exactly like their own screens do).
 class InvoiceLine {
-  final String kind; // 'product' | 'printing' | 'service'
+  final String
+  kind; // 'product' | 'printing' | 'service' | 'online' | 'recharge'
   final String name;
   final double price;
   final int qty;
   final String? productId; // stock line only
+  /// Online line only: the provider account the money leaves/enters
+  /// (e.g. 'Easypaisa'); recharge line only: the network (e.g. 'Jazz').
+  final String? provider;
+
+  /// Online line only: the actual amount transferred. [price] is the fee
+  /// (commission) on an online line; the transferred amount is [txnAmount].
+  /// When null, [price] is treated as the transferred amount and the fee
+  /// is computed from it.
+  final double? txnAmount;
   const InvoiceLine({
     required this.kind,
     required this.name,
     required this.price,
     this.qty = 1,
     this.productId,
+    this.provider,
+    this.txnAmount,
   });
 
   double get total => roundMoney(price * qty);
 }
 
-/// Invoice totals: subtotal = total (no tax in this shop), Balance Due =
-/// Total − Paid now. Paid more than the total is refused by the caller.
+/// Commission on a recharge of [amount] at the standard Rs 10 / Rs 1,000.
+double rechargeCommissionFor(double amount) =>
+    amount <= 0 ? 0 : roundMoney(amount / 1000 * 10);
+
+/// Splits a Paid-now amount across invoice line groups, proportional to
+/// each group's total. The last group takes the rounding remainder, so the
+/// split always adds up to [paid]. [paid] is clamped to [0, group total].
+///
+/// Each group: (cat, total, profit). Each share: (cat, total, profit,
+/// paid, udhar).
+List<({String cat, double total, double profit, double paid, double udhar})>
+allocPaid(
+  List<({String cat, double total, double profit})> groups,
+  double paid,
+) {
+  final tot = groups.fold(0.0, (a, g) => a + g.total);
+  final p = roundMoney(paid.clamp(0, tot));
+  var assigned = 0.0;
+  final out =
+      <
+        ({String cat, double total, double profit, double paid, double udhar})
+      >[];
+  for (var i = 0; i < groups.length; i++) {
+    final g = groups[i];
+    double share;
+    if (i == groups.length - 1) {
+      share = roundMoney(p - assigned);
+    } else {
+      share = tot > 0 ? roundMoney(p * g.total / tot) : 0;
+      assigned = roundMoney(assigned + share);
+    }
+    out.add((
+      cat: g.cat,
+      total: roundMoney(g.total),
+      profit: roundMoney(g.profit),
+      paid: share,
+      udhar: roundMoney(g.total - share),
+    ));
+  }
+  return out;
+}
+
 ({double subtotal, double total, double due}) invoiceTotals(
   Iterable<InvoiceLine> lines,
   double paidNow,
@@ -381,13 +432,13 @@ CashClose cashClose({
 }
 
 /// Fallback rate for the other print types (Photocopy / Photo / Scanning /
-/// ID Card …): the stored per-type rate when set (> 0), otherwise the B&W
-/// tier-1 rate. No fixed rate is invented for these types.
+/// ID Card …): the stored per-type rate when set (> 0), otherwise the flat
+/// B&W rate (Rs 20). No fixed rate is invented for these types.
 double otherPrintRate({
   required String type,
   required Map<String, dynamic> storedRates,
-  required double bwTier1,
+  double bwRate = 20,
 }) {
   final stored = (storedRates[type] as num?)?.toDouble() ?? 0;
-  return stored > 0 ? stored : bwTier1;
+  return stored > 0 ? stored : bwRate;
 }

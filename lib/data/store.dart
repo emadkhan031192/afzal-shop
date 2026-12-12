@@ -8,12 +8,14 @@ import '../core/customers.dart';
 import '../core/firebase_ready.dart';
 import '../core/logic.dart';
 import '../core/money.dart';
-import '../core/printing_rates.dart';
 import '../core/theme.dart';
 
 /// Collections stored under `users/{uid}/...` in Firestore.
 /// In offline demo mode the same lists live only in memory on this device
 /// (clearly labelled in the UI — nothing is faked as synced).
+///
+/// `moneyTxns` is the ONE money ledger. Every rupee that moves posts one
+/// row there (see [_postLedger]); all balances are recomputed from it.
 const kCollections = [
   'stock',
   'sales',
@@ -30,18 +32,30 @@ const kCollections = [
   'loadTxns',
   'onlineAccounts',
   'invoices',
+  // Single ledger money engine (v1.1.0): every money movement is one row.
+  'moneyTxns',
 ];
 
+/// Seed Services List: (name, category, price). The Printing entries are
+/// the shop's real price list — Total = qty × rate, flat, no tiers.
+/// Scanning lives in Online Services, NOT Printing.
 const kSeedServices = [
-  ('Videography', 'Videography'),
-  ('Digital Marketing', 'Digital Marketing'),
-  ('Social Media Designing', 'Design'),
-  ('YouTube Thumbnail', 'Design'),
-  ('CV Designing', 'Design'),
-  ('Online Apply', 'Online Services'),
-  ('Photo Printing', 'Printing'),
-  ('Photocopy', 'Printing'),
-  ('Scanning', 'Online Services'),
+  ('Videography', 'Videography', 0.0),
+  ('Digital Marketing', 'Digital Marketing', 0.0),
+  ('Social Media Designing', 'Design', 0.0),
+  ('YouTube Thumbnail', 'Design', 0.0),
+  ('CV Designing', 'Design', 0.0),
+  ('Online Apply', 'Online Services', 0.0),
+  ('4*6 Photo Printing', 'Printing', 80.0),
+  ('Photocopy', 'Printing', 10.0),
+  ('A4 Glossy photo', 'Printing', 180.0),
+  ('Passport size photo', 'Printing', 150.0),
+  ('B&W print L', 'Printing', 20.0),
+  ('B&W print H', 'Printing', 10.0),
+  ('B&W print M', 'Printing', 13.0),
+  ('Color Printing L', 'Printing', 30.0),
+  ('Color Printing M', 'Printing', 25.0),
+  ('Scanning', 'Online Services', 20.0),
 ];
 
 const kStockCategories = [
@@ -123,39 +137,52 @@ class ShopStore extends ChangeNotifier {
     'address': 'Near NADRA, Garhi Kapoora, Kot Doulat Zai, Mardan',
     'phone': '03161185662',
     'tagline': 'Videography • Digital Marketing • CV Design • Printing • Easypaisa/JazzCash',
+    'dashboardView': 'current',
+    'fontFamily': 'Poppins',
   };
   Map<String, dynamic> etRates = {'send': 10.0, 'withdraw': 20.0};
   Map<String, dynamic> printRates = {for (final t in kPrintTypes) t: 0.0};
 
-  /// Tiered printing rate card (Phase 3): B&W 20/10, Colour 25/20 —
-  /// editable in Settings → Printing Rates, never hard-coded into a bill.
-  /// The legacy per-type [printRates] still prices the other print types
-  /// (Photo Print, Photocopy, …) per unit; B/W A4 and Colour A4 are priced
-  /// from this card via computePrintPrice.
-  PrintRateCard printRateCard = const PrintRateCard();
   String thankYouTemplate = 'classic';
 
-  /// Phase 4 — Money Plan settings + live balances. All opening balances
-  /// default to 0 — never invented. Persisted in the profile doc under
-  /// 'money' so it syncs like the rest of the profile.
-  /// Shape: {
-  ///   'cashBalance': 0.0, 'cashOpening': 0.0,
-  ///   'loadBalances': {company: balance},
+  /// Phase 4 — Money Plan settings + live balances.
+  ///
+  /// SINGLE LEDGER: `moneyTxns` is the only truth. Balances are
+  /// recomputed from [money] base openings + the ledger on every read
+  /// (see [cashBalance], [loadBalance], [onlineBalance]); a stored value
+  /// that disagrees is never read. Shape of [money]:
+  /// {
+  ///   'cashBase': 0.0,            // opening cash (edited in Settings)
+  ///   'loadBase': {company: 0.0}, // opening load per company
+  ///   'cashBalance': 0.0,         // MIRROR of the computed cash (never read)
+  ///   'cashOpening': 0.0,         // MIRROR of today's derived opening
+  ///   'loadBalances': {company: balance}, // MIRROR of computed load
   ///   'onlineRates': {'send': 10.0, 'withdraw': 20.0},
   ///   'commissionPacks': [{'company':'Zong','pack':250,'deduct':230}, ...],
+  ///   'ledgerMigrated': false,    // legacy balances seeded into base once
   /// }
-  /// Online account balances live in the 'onlineAccounts' collection
-  /// (one row per account: name / opening / balance), NOT here, so each
-  /// account has its own history.
+  /// Online account openings live on the 'onlineAccounts' rows
+  /// ('opening' = base; 'balance' is a mirror, never read).
   Map<String, dynamic> money = {
+    'cashBase': 0.0,
+    'loadBase': <String, dynamic>{},
     'cashBalance': 0.0,
     'cashOpening': 0.0,
     'loadBalances': <String, dynamic>{},
     'onlineRates': {'send': 10.0, 'withdraw': 20.0},
     'commissionPacks': <Map<String, dynamic>>[],
+    'ledgerMigrated': false,
   };
 
+  /// Ids of deleted records, tombstoned so a Firestore snapshot can never
+  /// resurrect them. Persisted in the profile doc under 'deletedIds'
+  /// (capped at 2000, oldest dropped first).
+  final Set<String> _deletedIds = {};
+
   List<Map<String, dynamic>> col(String name) => _cols[name] ?? [];
+
+  /// The money ledger: every money movement is one row here.
+  List<Map<String, dynamic>> get moneyTxns => col('moneyTxns');
 
   FirebaseFirestore get _db => FirebaseFirestore.instance;
 
@@ -178,21 +205,25 @@ class ShopStore extends ChangeNotifier {
   Future<void> init() async {
     loading = true;
     notifyListeners();
+    var loadedOk = false;
     if (!_online) {
       // Demo mode, or Firebase never initialised (e.g. web appId on
       // Android): local data only, never touch Firestore.
       _seedLocal();
+      loadedOk = true;
     } else {
       try {
         await _loadFromFirestore();
         _everSynced = true;
         lastSyncFailed = false;
+        loadedOk = true;
       } catch (_) {
         // Offline: Firestore persistent cache serves reads; try once more.
         try {
           await _loadFromFirestore();
           _everSynced = true;
           lastSyncFailed = false;
+          loadedOk = true;
         } catch (_) {
           lastSyncFailed = true;
         }
@@ -216,20 +247,30 @@ class ShopStore extends ChangeNotifier {
         });
       }
     }
+    if (loadedOk) {
+      // One-time migration: legacy stored balances become base openings.
+      await _migrateLegacyBalances();
+      // Prune orphans, backfill missing rows, recompute.
+      await moneySelfHeal();
+      // Real printing price list (never duplicates, fixes Scanning).
+      await ensurePrintingServices();
+    }
+    _refreshDerived();
     loading = false;
     notifyListeners();
   }
 
   Future<void> _loadFromFirestore() async {
-    for (final c in kCollections) {
-      final snap = await _ref(c).get();
-      _cols[c] = snap.docs.map((d) => {'id': d.id, ...d.data()}).toList();
-    }
     final prof = await _profileRef().get();
     if (prof.exists && prof.data() != null) {
       final d = prof.data()!;
       if (d['profile'] is Map) {
         profile = Map<String, dynamic>.from(d['profile'] as Map);
+        _deletedIds
+          ..clear()
+          ..addAll(
+            ((profile['deletedIds'] as List?) ?? []).map((e) => e.toString()),
+          );
       }
       if (d['services'] is List) {
         services = (d['services'] as List)
@@ -242,15 +283,13 @@ class ShopStore extends ChangeNotifier {
       if (d['printRates'] is Map) {
         printRates = Map<String, dynamic>.from(d['printRates'] as Map);
       }
-      if (d['printRateCard'] is Map) {
-        printRateCard = PrintRateCard.fromMap(
-          Map<String, dynamic>.from(d['printRateCard'] as Map),
-        );
-      }
       if (d['money'] is Map) {
         money = Map<String, dynamic>.from(d['money'] as Map);
         money['loadBalances'] = Map<String, dynamic>.from(
           (money['loadBalances'] as Map?) ?? <String, dynamic>{},
+        );
+        money['loadBase'] = Map<String, dynamic>.from(
+          (money['loadBase'] as Map?) ?? <String, dynamic>{},
         );
         money['onlineRates'] = Map<String, dynamic>.from(
           (money['onlineRates'] as Map?) ?? {'send': 10.0, 'withdraw': 20.0},
@@ -260,6 +299,14 @@ class ShopStore extends ChangeNotifier {
         thankYouTemplate = d['thankYouTemplate'] as String;
       }
     }
+    for (final c in kCollections) {
+      final snap = await _ref(c).get();
+      _cols[c] = snap.docs
+          .map((d) => {'id': d.id, ...d.data()})
+          .where((row) => !_deletedIds.contains(row['id'] as String?))
+          .toList();
+    }
+    _refreshDerived();
   }
 
   Future<void> _saveProfileDoc() async {
@@ -269,7 +316,6 @@ class ShopStore extends ChangeNotifier {
       'services': services,
       'etRates': etRates,
       'printRates': printRates,
-      'printRateCard': printRateCard.toMap(),
       'money': money,
       'thankYouTemplate': thankYouTemplate,
     }, SetOptions(merge: true));
@@ -282,8 +328,8 @@ class ShopStore extends ChangeNotifier {
 
   Future<void> _seedFirestore() async {
     services = [
-      for (final (name, cat) in kSeedServices)
-        {'id': newId('sv'), 'name': name, 'cat': cat, 'price': 0.0},
+      for (final (name, cat, price) in kSeedServices)
+        {'id': newId('sv'), 'name': name, 'cat': cat, 'price': price},
     ];
     await _saveProfileDoc();
     seeded = true;
@@ -291,8 +337,8 @@ class ShopStore extends ChangeNotifier {
 
   void _seedLocal() {
     services = [
-      for (final (name, cat) in kSeedServices)
-        {'id': newId('sv'), 'name': name, 'cat': cat, 'price': 0.0},
+      for (final (name, cat, price) in kSeedServices)
+        {'id': newId('sv'), 'name': name, 'cat': cat, 'price': price},
     ];
     seeded = true;
   }
@@ -432,10 +478,43 @@ class ShopStore extends ChangeNotifier {
     });
   }
 
+  /// Reverses a customer's Balance Due / Total Spent by the given amounts
+  /// (used when an invoice / Udhar print job is deleted). Does nothing
+  /// when no such customer exists — a reversal never creates a ghost
+  /// customer with a negative balance.
+  Future<void> _reverseCustomer(
+    String? name,
+    String? phone,
+    double balanceDelta,
+    double spentDelta,
+  ) async {
+    final n = (name ?? '').trim();
+    if (n.isEmpty) return;
+    final target = findMergeTarget(col('customers'), {
+      'name': n,
+      'phone': (phone ?? '').trim(),
+    });
+    if (target == null) return;
+    await saveCustomer(
+      name: n,
+      phone: (phone ?? '').trim(),
+      balanceDelta: -balanceDelta,
+      spentDelta: -spentDelta,
+    );
+  }
+
   // ---------- sales / orders ----------
 
+  /// Adds a sale record WITHOUT posting money. Internal flows use this
+  /// and post their own ledger row ([_postLedger]); the public
+  /// [createSale] posts the ledger row for the sale itself.
+  Future<String> _addSaleRecord(Map<String, dynamic> sale) =>
+      add('sales', sale);
+
   /// Creates a sale unless one already exists for [orderId]
-  /// (duplicate-sale guard). Returns the sale id, or null if blocked.
+  /// (duplicate-sale guard). Posts its ledger row, so a standalone sale
+  /// (Quick Sale, direct sale) moves money exactly once. Returns the sale
+  /// id, or null if blocked.
   Future<String?> createSale(Map<String, dynamic> sale) async {
     final orderId = sale['orderId'] as String? ?? '';
     if (!canCreateSaleForOrder(
@@ -444,36 +523,64 @@ class ShopStore extends ChangeNotifier {
     )) {
       return null;
     }
-    return add('sales', sale);
+    final id = await _addSaleRecord(sale);
+    await _postLedgerForSale({...sale, 'id': id});
+    return id;
   }
 
   /// Marks an order Completed. Creates the linked sale exactly once
-  /// (guarded), marks any linked to-do done, and returns the sale id
-  /// (or the existing one) so the UI can show the Thank You card.
+  /// (guarded), posts the completion ledger row even when the remainder
+  /// to collect is Rs 0 (amount = collect, profit = full total — or 0
+  /// when the order came from an invoice, where the profit was already
+  /// posted at invoice time), marks any linked to-do done, and returns
+  /// the sale id (or the existing one) so the UI can show the Thank You
+  /// card.
   Future<String?> completeOrder(String orderId) async {
     final orders = col('orders');
     final i = orders.indexWhere((e) => e['id'] == orderId);
     if (i < 0) return null;
     final order = orders[i];
-    String? saleId;
     final total = (order['total'] as num?)?.toDouble() ?? 0;
-    if (total > 0) {
-      saleId = await createSale({
+    final advance = (order['advance'] as num?)?.toDouble() ?? 0;
+    final collect = roundMoney((total - advance).clamp(0, double.infinity));
+    final fromInvoice = ((order['invoiceNo'] as String?) ?? '').isNotEmpty;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    String? saleId;
+    final existing = col('sales')
+        .where((s) => s['orderId'] == orderId)
+        .firstOrNull;
+    if (existing != null) {
+      saleId = existing['id'] as String;
+    } else {
+      saleId = await _addSaleRecord({
         'orderId': orderId,
         'type': 'service',
         'desc': order['service'] ?? order['jobName'] ?? 'Service order',
         'customer': order['customer'] ?? '',
         'phone': order['phone'] ?? '',
-        'amount': total,
-        'profit': total,
+        'amount': collect,
+        'profit': fromInvoice ? 0 : total,
+        'payment': order['payment'] ?? 'Cash',
         'date': Ui.todayKey(),
-        'ts': DateTime.now().millisecondsSinceEpoch,
+        'ts': now,
       });
-      // If a sale already existed for this order, reuse it.
-      saleId ??= col('sales')
-          .where((s) => s['orderId'] == orderId)
-          .map((s) => s['id'] as String)
-          .firstOrNull;
+      final pocket = (order['payment'] as String?) ?? 'Cash';
+      final isCash = pocket == 'Cash';
+      await _postLedger(
+        kind: 'service',
+        cat: 'services',
+        cashDelta: isCash ? collect : 0,
+        accountDelta: isCash ? const {} : {pocket: collect},
+        profitDelta: fromInvoice ? 0 : total,
+        amount: collect,
+        account: isCash ? '' : pocket,
+        pocket: pocket,
+        ref: 'SL-$saleId',
+        recordId: saleId,
+        customer: (order['customer'] as String?) ?? '',
+        phone: (order['phone'] as String?) ?? '',
+        desc: 'Order $orderId completed — remainder collected',
+      );
     }
     await update('orders', orderId, {'status': 'Completed'});
     final todoId = order['todoId'] as String?;
@@ -493,6 +600,7 @@ class ShopStore extends ChangeNotifier {
       'done': false,
       'date': Ui.todayKey(),
       'orderId': order['id'] ?? '',
+      'invoiceNo': order['invoiceNo'] ?? '',
       'phone': order['phone'] ?? '',
     });
     if ((order['id'] as String?)?.isNotEmpty == true) {
@@ -503,9 +611,6 @@ class ShopStore extends ChangeNotifier {
 
   // ---------- derived figures ----------
 
-  double _sum(Iterable<Map<String, dynamic>> rows, String key) =>
-      rows.fold(0, (a, e) => a + ((e[key] as num?)?.toDouble() ?? 0));
-
   List<Map<String, dynamic>> salesOn(String date) =>
       col('sales').where((s) => s['date'] == date).toList();
 
@@ -514,14 +619,23 @@ class ShopStore extends ChangeNotifier {
           .where((s) => (s['date'] as String? ?? '').startsWith(month))
           .toList();
 
-  /// Today revenue = sum of amounts (turnover) of today's sales.
-  double todayRevenue() => _sum(salesOn(Ui.todayKey()), 'amount');
+  /// Today revenue (turnover) from the ledger (see [revenueOn]).
+  double todayRevenue() => revenueOn(Ui.todayKey());
 
-  /// Month profit = sum of profit fields (online/recharge contribute
-  /// commission only — see logic.turnoverProfitFor).
-  double monthProfit() => _sum(salesInMonth(Ui.monthKey()), 'profit');
+  /// Month profit from the ledger: every profit leg in the month.
+  double monthProfit() => roundMoney(
+    moneyTxns
+        .where((t) => (t['date'] as String? ?? '').startsWith(Ui.monthKey()))
+        .fold(0.0, (a, t) => a + _num(t, 'profitDelta')),
+  );
 
-  double monthTurnover() => _sum(salesInMonth(Ui.monthKey()), 'amount');
+  /// Month turnover from the ledger (same revenue rule as [revenueOn]).
+  double monthTurnover() => roundMoney(
+    moneyTxns
+        .where((t) => (t['date'] as String? ?? '').startsWith(Ui.monthKey()))
+        .where(_countsAsRevenue)
+        .fold(0.0, (a, t) => a + _num(t, 'amount')),
+  );
 
   int pendingOrders() =>
       col('orders').where((o) => o['status'] != 'Completed').length;
@@ -553,10 +667,7 @@ class ShopStore extends ChangeNotifier {
       final day = now.subtract(Duration(days: d));
       final key =
           '${day.year}-${day.month.toString().padLeft(2, '0')}-${day.day.toString().padLeft(2, '0')}';
-      out.add((
-        label: '${day.day}/${day.month}',
-        amount: _sum(salesOn(key), 'amount'),
-      ));
+      out.add((label: '${day.day}/${day.month}', amount: revenueOn(key)));
     }
     return out;
   }
@@ -575,30 +686,87 @@ class ShopStore extends ChangeNotifier {
     return list.take(5).toList();
   }
 
-  // ---------- Phase 4 — Money Plan ----------
+  // ---------- Single ledger money engine ----------
 
-  double get cashBalance => (money['cashBalance'] as num?)?.toDouble() ?? 0;
-  double get cashOpening => (money['cashOpening'] as num?)?.toDouble() ?? 0;
+  static double _num(Map<String, dynamic> row, String key) =>
+      (row[key] as num?)?.toDouble() ?? 0;
 
-  Map<String, dynamic> get _loadBalances => Map<String, dynamic>.from(
-    (money['loadBalances'] as Map?) ?? <String, dynamic>{},
-  );
+  /// A ledger row's per-company / per-account delta map, as doubles.
+  static Map<String, double> _deltaMap(dynamic raw) {
+    if (raw is! Map) return {};
+    final out = <String, double>{};
+    raw.forEach((k, v) {
+      if (v is num) out[k.toString()] = v.toDouble();
+    });
+    return out;
+  }
 
-  double loadBalance(String company) =>
-      (_loadBalances[company] as num?)?.toDouble() ?? 0;
+  /// Cash base (opening cash, edited in Settings — base only, no ledger
+  /// row, so it can never double-count).
+  double get cashBase => _num(money, 'cashBase');
 
-  double loadTotal() => kLoadCompanies.fold(0.0, (a, c) => a + loadBalance(c));
+  /// Opening load for one company.
+  double loadBase(String company) =>
+      _num(_deltaMap(money['loadBase']), company);
 
-  double onlineBalance(String name) {
+  /// Opening balance of one online account (the row's 'opening' is base).
+  double _onlineOpening(String name) {
     final row = col('onlineAccounts')
         .where((a) => (a['name'] as String?) == name)
         .firstOrNull;
-    return (row?['balance'] as num?)?.toDouble() ?? 0;
+    return (row?['opening'] as num?)?.toDouble() ?? 0;
   }
 
-  double onlineTotal() =>
-      col('onlineAccounts')
-          .fold(0.0, (a, e) => a + ((e['balance'] as num?)?.toDouble() ?? 0));
+  double _ledgerCashSum([String? date]) => moneyTxns
+      .where((t) => date == null || t['date'] == date)
+      .fold(0.0, (a, t) => a + _num(t, 'cashDelta'));
+
+  double _ledgerLoadSum(String company, [String? date]) => moneyTxns
+      .where((t) => date == null || t['date'] == date)
+      .fold(0.0, (a, t) => a + (_deltaMap(t['loadDelta'])[company] ?? 0));
+
+  double _ledgerAccountSum(String name, [String? date]) => moneyTxns
+      .where((t) => date == null || t['date'] == date)
+      .fold(0.0, (a, t) => a + (_deltaMap(t['accountDelta'])[name] ?? 0));
+
+  double _ledgerProfitSum([String? date]) => moneyTxns
+      .where((t) => date == null || t['date'] == date)
+      .fold(0.0, (a, t) => a + _num(t, 'profitDelta'));
+
+  /// Cash in Shop = base + every ledger cash leg. The ledger wins over
+  /// any stored balance.
+  double get cashBalance => roundMoney(cashBase + _ledgerCashSum());
+
+  /// Today's derived opening cash: base + every ledger row dated BEFORE
+  /// today. Never trusted from a stored snapshot.
+  double get cashOpening {
+    final open = dayOpening(Ui.todayKey());
+    return (open['cash'] as num).toDouble();
+  }
+
+  /// All load companies known anywhere (defaults + base + ledger).
+  Iterable<String> get _loadCompanies {
+    final out = <String>{...kLoadCompanies};
+    out.addAll(_deltaMap(money['loadBase']).keys);
+    for (final t in moneyTxns) {
+      out.addAll(_deltaMap(t['loadDelta']).keys);
+    }
+    return out;
+  }
+
+  double loadBalance(String company) =>
+      roundMoney(loadBase(company) + _ledgerLoadSum(company));
+
+  double loadTotal() =>
+      roundMoney(_loadCompanies.fold(0.0, (a, c) => a + loadBalance(c)));
+
+  double onlineBalance(String name) =>
+      roundMoney(_onlineOpening(name) + _ledgerAccountSum(name));
+
+  double onlineTotal() => roundMoney(
+    col('onlineAccounts')
+        .fold(0.0, (a, e) => a + onlineBalance((e['name'] as String?) ?? '')),
+  );
 
   double totalMoneyNow() => totalMoney(
     cash: cashBalance,
@@ -606,13 +774,261 @@ class ShopStore extends ChangeNotifier {
     onlineTotal: onlineTotal(),
   );
 
-  /// Today's earned = sum of today's sales 'profit' (product margin, full
-  /// service/printing fee, load commission, online fee). Buy Load is NOT
-  /// earned — it only converts cash into load balance.
-  double todayEarned() => _sum(salesOn(Ui.todayKey()), 'profit');
+  /// Derived opening for [date]: base + every ledger row dated before it.
+  /// Cash Close starts from this — never from a stored snapshot.
+  Map<String, dynamic> dayOpening(String date) {
+    var cash = cashBase;
+    final load = <String, double>{
+      for (final c in _loadCompanies) c: loadBase(c),
+    };
+    final accounts = <String, double>{
+      for (final a in col('onlineAccounts'))
+        (a['name'] as String? ?? ''): _onlineOpening(
+          (a['name'] as String?) ?? '',
+        ),
+    };
+    for (final t in moneyTxns) {
+      if ((t['date'] as String? ?? '').compareTo(date) >= 0) continue;
+      cash += _num(t, 'cashDelta');
+      _deltaMap(t['loadDelta']).forEach((k, v) => load[k] = (load[k] ?? 0) + v);
+      _deltaMap(t['accountDelta'])
+          .forEach((k, v) => accounts[k] = (accounts[k] ?? 0) + v);
+    }
+    return {
+      'date': date,
+      'cash': roundMoney(cash),
+      'load': {for (final e in load.entries) e.key: roundMoney(e.value)},
+      'accounts': {
+        for (final e in accounts.entries) e.key: roundMoney(e.value),
+      },
+    };
+  }
 
-  double todayExpenses() =>
-      _sum(col('expenses').where((e) => e['date'] == Ui.todayKey()), 'amount');
+  /// Refreshes the stored mirrors (money['cashBalance'] /
+  /// money['loadBalances'] / online row 'balance' / money['cashOpening'])
+  /// from the ledger. The mirrors are never read — they exist so a stored
+  /// value never disagrees with the ledger for long.
+  void _refreshDerived() {
+    money['cashBalance'] = cashBalance;
+    money['cashOpening'] = cashOpening;
+    money['loadBalances'] = {for (final c in _loadCompanies) c: loadBalance(c)};
+    for (final row in col('onlineAccounts')) {
+      row['balance'] = onlineBalance((row['name'] as String?) ?? '');
+    }
+  }
+
+  /// After any money change: recompute mirrors, save the profile doc,
+  /// notify.
+  Future<void> _afterMoneyChange() async {
+    _refreshDerived();
+    notifyListeners();
+    await _saveProfileDoc();
+  }
+
+  /// Posts ONE ledger row for a money movement. Shape:
+  /// {id, kind, cat, date, ts, cashDelta, loadDelta:{company:amt},
+  /// accountDelta:{name:amt}, profitDelta, amount, udhar, ref, recordId,
+  /// invoiceNo, company, account, pocket, customer, phone, desc}.
+  /// Kinds: sale | print | service | load_buy | load_sell | online_send |
+  /// online_withdraw | online_deposit | expense | udhar_pay | cash_in |
+  /// opening (legacy rows only — never posted by new code).
+  Future<Map<String, dynamic>> _postLedger({
+    required String kind,
+    required String cat,
+    String date = '',
+    double cashDelta = 0,
+    Map<String, double> loadDelta = const {},
+    Map<String, double> accountDelta = const {},
+    double profitDelta = 0,
+    double amount = 0,
+    double udhar = 0,
+    String ref = '',
+    String recordId = '',
+    String invoiceNo = '',
+    String company = '',
+    String account = '',
+    String pocket = 'Cash',
+    String customer = '',
+    String phone = '',
+    String desc = '',
+  }) async {
+    final row = <String, dynamic>{
+      'id': newId('txn'),
+      'kind': kind,
+      'cat': cat,
+      'date': date.isEmpty ? Ui.todayKey() : date,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+      'cashDelta': roundMoney(cashDelta),
+      'loadDelta': {
+        for (final e in loadDelta.entries) e.key: roundMoney(e.value),
+      },
+      'accountDelta': {
+        for (final e in accountDelta.entries) e.key: roundMoney(e.value),
+      },
+      'profitDelta': roundMoney(profitDelta),
+      'amount': roundMoney(amount),
+      'udhar': roundMoney(udhar),
+      'ref': ref,
+      'recordId': recordId,
+      'invoiceNo': invoiceNo,
+      'company': company,
+      'account': account,
+      'pocket': pocket,
+      'customer': customer,
+      'phone': phone,
+      'desc': desc,
+    };
+    await add('moneyTxns', row);
+    await _afterMoneyChange();
+    return row;
+  }
+
+  /// Posts the ledger row for one standalone sale record (the public
+  /// [createSale] path and the self-heal backfill). Internal flows that
+  /// post their own row (invoice groups, load, online, print, completion)
+  /// do NOT use this.
+  Future<void> _postLedgerForSale(Map<String, dynamic> sale) async {
+    final id = sale['id'] as String? ?? '';
+    final type = (sale['type'] as String?) ?? '';
+    final amount = _num(sale, 'amount');
+    final profit = _num(sale, 'profit');
+    final payment = (sale['payment'] as String?) ?? 'Cash';
+    final date = (sale['date'] as String?) ?? Ui.todayKey();
+    final customer = (sale['customer'] as String?) ?? '';
+    final phone = (sale['phone'] as String?) ?? '';
+    final desc = (sale['desc'] as String?) ?? '';
+    final isCash = payment == 'Cash';
+    final isOnline =
+        !isCash &&
+        payment != 'Udhar' &&
+        (isOnlinePocket(payment) ||
+            col('onlineAccounts')
+                .any((a) => (a['name'] as String?) == payment));
+    if (type == 'online') {
+      final name = (sale['desc'] as String?) ?? '';
+      final isWithdraw = name.toLowerCase().contains('withdraw');
+      var provider = name.split(' ').first;
+      if (!col('onlineAccounts')
+          .any((a) => (a['name'] as String?) == provider)) {
+        provider = isOnline ? payment : 'Easypaisa';
+      }
+      final fx = onlineTxnEffects(
+        kind: isWithdraw ? 'withdraw' : 'send',
+        amount: amount,
+        fee: profit,
+      );
+      await _postLedger(
+        kind: isWithdraw ? 'online_withdraw' : 'online_send',
+        cat: 'online',
+        date: date,
+        cashDelta: fx.cashDelta,
+        accountDelta: {provider: fx.accountDelta},
+        profitDelta: fx.profitDelta,
+        amount: amount,
+        account: provider,
+        pocket: provider,
+        ref: 'SL-$id',
+        recordId: id,
+        customer: customer,
+        phone: phone,
+        desc: desc,
+      );
+      return;
+    }
+    if (type == 'load' || type == 'recharge') {
+      final network =
+          (sale['network'] as String?) ??
+          (sale['company'] as String?) ??
+          desc.split(' ').first;
+      final deducted = roundMoney(amount - profit);
+      await _postLedger(
+        kind: 'load_sell',
+        cat: 'load',
+        date: date,
+        cashDelta: isCash ? amount : 0,
+        accountDelta: isCash || !isOnline ? const {} : {payment: amount},
+        loadDelta: network.isEmpty ? const {} : {network: -deducted},
+        profitDelta: profit,
+        amount: amount,
+        udhar: isCash || isOnline ? 0 : amount,
+        company: network,
+        pocket: payment,
+        ref: 'SL-$id',
+        recordId: id,
+        customer: customer,
+        phone: phone,
+        desc: desc,
+      );
+      return;
+    }
+    final cat = switch (type) {
+      'product' => 'sales',
+      'service' => 'services',
+      'printing' => 'printing',
+      'cash_in' => 'cash_in',
+      _ => 'sales',
+    };
+    final kind = switch (type) {
+      'printing' => 'print',
+      'cash_in' => 'cash_in',
+      _ => 'sale',
+    };
+    await _postLedger(
+      kind: kind,
+      cat: cat,
+      date: date,
+      cashDelta: isCash ? amount : 0,
+      accountDelta: isOnline ? {payment: amount} : const {},
+      profitDelta: profit,
+      amount: amount,
+      udhar: payment == 'Udhar' ? amount : 0,
+      pocket: payment,
+      ref: id.startsWith('CI-') ? id : 'SL-$id',
+      recordId: id,
+      customer: customer,
+      phone: phone,
+      desc: desc,
+    );
+  }
+
+  /// True when a ledger row counts towards turnover ([revenueOn] /
+  /// [monthTurnover]). A completion row for an invoice-born order is
+  /// skipped: the invoice row already counted the full charge, so
+  /// counting the remainder again would double-count Total Spent.
+  bool _countsAsRevenue(Map<String, dynamic> row) {
+    final kind = (row['kind'] as String?) ?? '';
+    if (kind == 'sale' ||
+        kind == 'print' ||
+        kind == 'load_sell' ||
+        kind == 'online_send' ||
+        kind == 'online_withdraw' ||
+        kind == 'online_deposit') {
+      return true;
+    }
+    if (kind == 'service') {
+      final saleId = (row['recordId'] as String?) ?? '';
+      final sale = col('sales').where((s) => s['id'] == saleId).firstOrNull;
+      final orderId = (sale?['orderId'] as String?) ?? '';
+      if (orderId.isEmpty) return true;
+      final order = col('orders').where((o) => o['id'] == orderId).firstOrNull;
+      return ((order?['invoiceNo'] as String?) ?? '').isEmpty;
+    }
+    return false;
+  }
+
+  /// Today's earned = sum of today's ledger profit legs (load bonus,
+  /// load commission, online fee, service/printing fees, Cash In, sale
+  /// margins — every view counts each earning once).
+  double todayEarned() => earnedOn(Ui.todayKey());
+
+  /// Expenses on one date, from the ledger.
+  double expensesOn(String date) => roundMoney(
+    moneyTxns
+        .where((t) => t['date'] == date && t['kind'] == 'expense')
+        .fold(0.0, (a, t) => a + _num(t, 'amount')),
+  );
+
+  double todayExpenses() => expensesOn(Ui.todayKey());
 
   double todayProfit() =>
       profitToday(earnedToday: todayEarned(), expensesToday: todayExpenses());
@@ -625,54 +1041,152 @@ class ShopStore extends ChangeNotifier {
   List<Map<String, dynamic>> rowsOn(String coll, String date) =>
       col(coll).where((r) => r['date'] == date).toList();
 
-  /// Revenue (turnover) on one date.
-  double revenueOn(String date) => _sum(salesOn(date), 'amount');
+  /// Revenue (turnover) on one date, from the ledger.
+  double revenueOn(String date) => roundMoney(
+    moneyTxns
+        .where((t) => t['date'] == date)
+        .where(_countsAsRevenue)
+        .fold(0.0, (a, t) => a + _num(t, 'amount')),
+  );
 
-  /// Earned (profit) on one date.
-  double earnedOn(String date) => _sum(salesOn(date), 'profit');
-
-  /// Expenses on one date.
-  double expensesOn(String date) =>
-      _sum(col('expenses').where((e) => e['date'] == date), 'amount');
+  /// Earned (profit) on one date, from the ledger.
+  double earnedOn(String date) => roundMoney(_ledgerProfitSum(date));
 
   /// Profit (earned − expenses) on one date.
   double profitOn(String date) =>
       profitToday(earnedToday: earnedOn(date), expensesToday: expensesOn(date));
 
-  Future<void> _setCash(double value) async {
-    money['cashBalance'] = roundMoney(value);
-    await _saveProfileDoc();
-    notifyListeners();
+  // ---------- openings / current balances (base only, no ledger row) ----------
+
+  /// Opening edit (Settings): cash base becomes [value]. No ledger row,
+  /// no double count — the same value set twice stays the same value.
+  Future<void> setCashOpening(double value) async {
+    money['cashBase'] = roundMoney(value);
+    money['cashOpening'] = roundMoney(value);
+    await _afterMoneyChange();
   }
 
-  Future<void> _setLoad(String company, double value) async {
-    final balances = _loadBalances;
-    balances[company] = roundMoney(value);
-    money['loadBalances'] = balances;
-    await _saveProfileDoc();
-    notifyListeners();
+  /// Set Cash in Shop to [desiredCurrent] now: base = desired − ledger
+  /// sum, so the live balance lands exactly on [desiredCurrent]. No
+  /// ledger row, no Earned / Profit.
+  Future<void> setCashBalance(double desiredCurrent) async {
+    money['cashBase'] = roundMoney(desiredCurrent - _ledgerCashSum());
+    await _afterMoneyChange();
   }
 
-  Future<void> _setAccountBalance(String name, double value) async {
+  /// Opening edit (Settings): load base for [company] becomes [value].
+  Future<void> setLoadOpening(String company, double value) async {
+    final base = Map<String, dynamic>.from(
+      (money['loadBase'] as Map?) ?? <String, dynamic>{},
+    );
+    base[company] = roundMoney(value);
+    money['loadBase'] = base;
+    await _afterMoneyChange();
+  }
+
+  /// Set a company's load to [desiredCurrent] now (base = desired −
+  /// ledger sum). No ledger row.
+  Future<void> setLoadBalance(String company, double desiredCurrent) async {
+    final base = Map<String, dynamic>.from(
+      (money['loadBase'] as Map?) ?? <String, dynamic>{},
+    );
+    base[company] = roundMoney(desiredCurrent - _ledgerLoadSum(company));
+    money['loadBase'] = base;
+    await _afterMoneyChange();
+  }
+
+  /// Opening edit (Settings): an online account's opening becomes [value].
+  Future<void> setOnlineOpening(String name, double value) async {
     final row = col('onlineAccounts')
         .where((a) => (a['name'] as String?) == name)
         .firstOrNull;
     if (row == null) {
       await add('onlineAccounts', {
         'name': name,
-        'opening': 0.0,
+        'opening': roundMoney(value),
         'balance': roundMoney(value),
         'date': Ui.todayKey(),
       });
     } else {
       await update('onlineAccounts', row['id'] as String, {
-        'balance': roundMoney(value),
+        'opening': roundMoney(value),
       });
+    }
+    await _afterMoneyChange();
+  }
+
+  /// Set an online account to [desiredCurrent] now: base = desired −
+  /// ledger sum for that account. REPLACES the balance (does not add),
+  /// posts NO ledger row, no Earned / Profit.
+  Future<void> setOnlineBalance(String name, double desiredCurrent) async {
+    final opening = roundMoney(desiredCurrent - _ledgerAccountSum(name));
+    final row = col('onlineAccounts')
+        .where((a) => (a['name'] as String?) == name)
+        .firstOrNull;
+    if (row == null) {
+      await add('onlineAccounts', {
+        'name': name,
+        'opening': opening,
+        'balance': roundMoney(desiredCurrent),
+        'date': Ui.todayKey(),
+      });
+    } else {
+      await update('onlineAccounts', row['id'] as String, {'opening': opening});
+    }
+    await _afterMoneyChange();
+  }
+
+  /// Throws the exact insufficient-funds error when [account] cannot
+  /// cover [amount]. The check uses the ledger-computed balance. Cash in
+  /// Shop is never checked.
+  void _requireOnlineFunds(String account, double amount) {
+    final bal = onlineBalance(account);
+    if (bal + 0.005 < amount) {
+      throw StateError(
+        'Not enough in $account — you have Rs ${bal.toStringAsFixed(0)}, '
+        'you tried to send Rs ${amount.toStringAsFixed(0)}.',
+      );
     }
   }
 
-  /// Buy Load: Cash −Invested, load[company] +Worth. Returns the bonus.
-  /// Throws [ArgumentError] on non-positive invested / negative worth.
+  /// One-time migration from the old stored balances: when the ledger is
+  /// empty but stored balances are nonzero, the stored balances become
+  /// the base openings ONCE (marked in money['ledgerMigrated'] so it
+  /// never re-runs), then everything recomputes from base + ledger.
+  Future<void> _migrateLegacyBalances() async {
+    if (money['ledgerMigrated'] == true) return;
+    if (moneyTxns.isNotEmpty) {
+      money['ledgerMigrated'] = true;
+      return;
+    }
+    final legacyCash =
+        (money['cashBalance'] as num?)?.toDouble() ??
+        (money['cashOpening'] as num?)?.toDouble() ??
+        0;
+    money['cashBase'] = roundMoney(legacyCash);
+    final legacyLoad = money['loadBalances'];
+    if (legacyLoad is Map) {
+      money['loadBase'] = {
+        for (final e in legacyLoad.entries)
+          e.key.toString(): (e.value as num?)?.toDouble() ?? 0,
+      };
+    } else {
+      money['loadBase'] = <String, dynamic>{};
+    }
+    for (final row in col('onlineAccounts')) {
+      final bal = (row['balance'] as num?)?.toDouble();
+      final opening = (row['opening'] as num?)?.toDouble() ?? 0;
+      row['opening'] = bal ?? opening;
+    }
+    money['ledgerMigrated'] = true;
+    await _saveProfileDoc();
+  }
+
+  // ---------- Phase 4 — Money Plan: load / online / expenses ----------
+
+  /// Buy Load: Cash −Invested, load[company] +Worth, Profit +Bonus.
+  /// Returns the bonus. Throws [ArgumentError] on non-positive invested /
+  /// negative worth.
   Future<double> buyLoad({
     required String company,
     required double invested,
@@ -681,9 +1195,7 @@ class ShopStore extends ChangeNotifier {
     if (invested <= 0) throw ArgumentError('Invested amount must be > 0.');
     if (worth < 0) throw ArgumentError('Worth received cannot be negative.');
     final result = buyLoadMath(invested: invested, worth: worth);
-    await _setCash(cashBalance - invested);
-    await _setLoad(company, loadBalance(company) + worth);
-    await add('loadTxns', {
+    final id = await add('loadTxns', {
       'kind': 'buy',
       'company': company,
       'invested': invested,
@@ -692,6 +1204,20 @@ class ShopStore extends ChangeNotifier {
       'date': Ui.todayKey(),
       'ts': DateTime.now().millisecondsSinceEpoch,
     });
+    await _postLedger(
+      kind: 'load_buy',
+      cat: 'load',
+      cashDelta: -invested,
+      loadDelta: {company: worth},
+      profitDelta: result.bonus,
+      amount: invested,
+      company: company,
+      ref: 'PKG-$id',
+      recordId: id,
+      desc:
+          '$company load bought — invested Rs ${invested.toStringAsFixed(0)}, '
+          'worth Rs ${worth.toStringAsFixed(0)}',
+    );
     return result.bonus;
   }
 
@@ -756,27 +1282,44 @@ class ShopStore extends ChangeNotifier {
       cashReceived: cashReceived,
       commission: commission,
     );
-    for (final entry in deductedByCompany.entries) {
-      if (entry.value > 0) {
-        await _setLoad(entry.key, loadBalance(entry.key) + (-entry.value));
-      }
-    }
-    await _setCash(cashBalance + effects.cashDelta);
-    await add('loadTxns', {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final id = await add('loadTxns', {
       'kind': 'sell',
       'company': deductedByCompany.keys.join(', '),
       'given': given,
       'deducted': deducted,
       'commission': commission,
       'cashReceived': cashReceived,
+      'deductedByCompany': {
+        for (final e in deductedByCompany.entries) e.key: e.value,
+      },
       'customer': customer,
       'phone': phone,
       'date': Ui.todayKey(),
-      'ts': DateTime.now().millisecondsSinceEpoch,
+      'ts': now,
     });
+    await _postLedger(
+      kind: 'load_sell',
+      cat: 'load',
+      cashDelta: effects.cashDelta,
+      loadDelta: {for (final e in deductedByCompany.entries) e.key: -e.value},
+      profitDelta: effects.profitDelta,
+      amount: given,
+      company: deductedByCompany.keys.join(', '),
+      ref: 'SELL-$id',
+      recordId: id,
+      customer: customer,
+      phone: phone,
+      desc:
+          '${deductedByCompany.keys.join(', ')} load sold — sold Rs '
+          '${given.toStringAsFixed(0)}, deducted Rs '
+          '${deducted.toStringAsFixed(0)}, commission Rs '
+          '${commission.toStringAsFixed(0)}',
+    );
     // Sale row so Reports / Dashboard see it: turnover = given (cash
-    // collected), profit = commission only.
-    await createSale({
+    // collected), profit = commission only. Linked to the load txn so a
+    // delete reverses both together.
+    await _addSaleRecord({
       'type': 'load',
       'desc': 'Load sold (end of day)',
       'customer': customer,
@@ -784,8 +1327,9 @@ class ShopStore extends ChangeNotifier {
       'amount': given,
       'profit': commission,
       'payment': 'Cash',
+      'loadTxnId': id,
       'date': Ui.todayKey(),
-      'ts': DateTime.now().millisecondsSinceEpoch,
+      'ts': now,
     });
     return null;
   }
@@ -810,7 +1354,9 @@ class ShopStore extends ChangeNotifier {
   }
 
   /// Online Send / Withdraw / Deposit. ONLY the linked account moves.
-  /// Returns the fee charged (0 for deposits).
+  /// A Send that the account cannot cover throws the exact
+  /// insufficient-funds [StateError] and moves nothing. Returns the fee
+  /// charged (0 for deposits).
   Future<double> recordOnlineTxn({
     required String account,
     required String kind, // 'send' | 'withdraw' | 'deposit'
@@ -826,25 +1372,40 @@ class ShopStore extends ChangeNotifier {
         ? (rates['withdraw'] as num?)?.toDouble() ?? 20
         : (rates['send'] as num?)?.toDouble() ?? 10;
     final fee = kind == 'deposit' ? 0.0 : onlineFeeFor(amount, rate);
+    if (kind == 'send') _requireOnlineFunds(account, amount);
     final effects = onlineTxnEffects(kind: kind, amount: amount, fee: fee);
-    await _setAccountBalance(
-      account,
-      onlineBalance(account) + effects.accountDelta,
-    );
-    await _setCash(cashBalance + effects.cashDelta);
-    await add('etxns', {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final id = await add('etxns', {
       'provider': account,
       'type': kind,
       'amount': amount,
+      'comm': fee,
       'commission': fee,
       'customer': customer,
       'phone': phone,
       'date': Ui.todayKey(),
-      'ts': DateTime.now().millisecondsSinceEpoch,
+      'ts': now,
     });
+    await _postLedger(
+      kind: 'online_$kind',
+      cat: 'online',
+      cashDelta: effects.cashDelta,
+      accountDelta: {account: effects.accountDelta},
+      profitDelta: effects.profitDelta,
+      amount: amount,
+      account: account,
+      pocket: account,
+      ref: 'ET-$id',
+      recordId: id,
+      customer: customer,
+      phone: phone,
+      desc:
+          '$account $kind Rs ${amount.toStringAsFixed(0)}'
+          '${fee > 0 ? ' (fee Rs ${fee.toStringAsFixed(0)})' : ''}',
+    );
     if (kind != 'deposit') {
       // Turnover = full amount, profit = fee only (same rule as v15).
-      await createSale({
+      await _addSaleRecord({
         'type': 'online',
         'desc': '$account ${kind == 'send' ? 'Send' : 'Withdraw'}',
         'customer': customer,
@@ -852,8 +1413,9 @@ class ShopStore extends ChangeNotifier {
         'amount': amount,
         'profit': fee,
         'payment': account,
+        'etxnId': id,
         'date': Ui.todayKey(),
-        'ts': DateTime.now().millisecondsSinceEpoch,
+        'ts': now,
       });
     }
     return fee;
@@ -876,54 +1438,61 @@ class ShopStore extends ChangeNotifier {
 
   /// Expense from a pocket: Cash (cash balance) or an online account.
   /// That pocket goes down by the amount; Total Money goes down too.
-  Future<void> addExpensePocket({
+  /// An online pocket that cannot cover the amount throws the exact
+  /// insufficient-funds [StateError]. Returns the expense record id.
+  Future<String> addExpensePocket({
     required String desc,
     required double amount,
     required String pocket,
     String category = 'General',
   }) async {
     if (amount <= 0) throw ArgumentError('Amount must be > 0.');
-    if (pocket == 'Cash') {
-      await _setCash(cashBalance - amount);
-    } else if (isOnlinePocket(pocket) ||
-        col('onlineAccounts').any((a) => (a['name'] as String?) == pocket)) {
-      await _setAccountBalance(pocket, onlineBalance(pocket) - amount);
-    }
-    await add('expenses', {
+    final isCash = pocket == 'Cash';
+    final isOnline =
+        !isCash &&
+        (isOnlinePocket(pocket) ||
+            col('onlineAccounts').any((a) => (a['name'] as String?) == pocket));
+    if (isOnline) _requireOnlineFunds(pocket, amount);
+    final id = await add('expenses', {
       'desc': desc,
       'category': category,
       'amount': amount,
       'pocket': pocket,
+      'payment': pocket,
       'date': Ui.todayKey(),
       'ts': DateTime.now().millisecondsSinceEpoch,
     });
+    await _postLedger(
+      kind: 'expense',
+      cat: 'expense',
+      cashDelta: isCash ? -amount : 0,
+      accountDelta: isCash || !isOnline ? const {} : {pocket: -amount},
+      amount: amount,
+      account: isCash ? '' : pocket,
+      pocket: pocket,
+      ref: 'EXP-$id',
+      recordId: id,
+      desc: desc,
+    );
+    return id;
   }
 
   // ---------- Phase 4 — Printing: quick vs linked ----------
 
   /// Quick Print (small / unknown customer): type + pages + amount only,
-  /// no name. Adds to the Printing total for the date.
+  /// no name. Adds to the Printing total for the date. Flat pricing —
+  /// Total = pages × rate; the old `flatRate` switch no longer prices
+  /// anything and is kept only so old callers still compile.
   Future<void> quickPrint({
     required String type,
     required int pages,
     required double amount,
     required String source,
-    required bool flatRate,
+    bool flatRate = true,
     String breakdown = '',
   }) async {
-    await createSale({
-      'type': 'printing',
-      'desc': '$type × $pages',
-      'customer': '',
-      'phone': '',
-      'amount': amount,
-      'profit': amount,
-      'qty': pages,
-      'payment': 'Cash',
-      'date': Ui.todayKey(),
-      'ts': DateTime.now().millisecondsSinceEpoch,
-    });
-    await add('printing', {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final jobId = await add('printing', {
       'ptype': type,
       'desc': '$type × $pages',
       'breakdown': breakdown,
@@ -937,9 +1506,31 @@ class ShopStore extends ChangeNotifier {
       'payment': 'Cash',
       'amount': amount,
       'date': Ui.todayKey(),
-      'ts': DateTime.now().millisecondsSinceEpoch,
+      'ts': now,
     });
-    await _setCash(cashBalance + amount);
+    await _addSaleRecord({
+      'type': 'printing',
+      'desc': '$type × $pages',
+      'customer': '',
+      'phone': '',
+      'amount': amount,
+      'profit': amount,
+      'qty': pages,
+      'payment': 'Cash',
+      'printJobId': jobId,
+      'date': Ui.todayKey(),
+      'ts': now,
+    });
+    await _postLedger(
+      kind: 'print',
+      cat: 'printing',
+      cashDelta: amount,
+      profitDelta: amount,
+      amount: amount,
+      ref: 'PRT-$jobId',
+      recordId: jobId,
+      desc: '$type × $pages',
+    );
   }
 
   /// Linked Print (big job): customer name + phone required, status
@@ -949,12 +1540,13 @@ class ShopStore extends ChangeNotifier {
     required int pages,
     required double amount,
     required String source,
-    required bool flatRate,
+    bool flatRate = true,
     required String customer,
     required String phone,
     String breakdown = '',
     String payment = 'Cash',
   }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
     final id = await add('printing', {
       'ptype': type,
       'desc': '$type × $pages',
@@ -969,9 +1561,9 @@ class ShopStore extends ChangeNotifier {
       'payment': payment,
       'amount': amount,
       'date': Ui.todayKey(),
-      'ts': DateTime.now().millisecondsSinceEpoch,
+      'ts': now,
     });
-    await createSale({
+    await _addSaleRecord({
       'type': 'printing',
       'desc': '$type × $pages — $customer',
       'customer': customer,
@@ -980,12 +1572,25 @@ class ShopStore extends ChangeNotifier {
       'profit': amount,
       'qty': pages,
       'payment': payment,
+      'printJobId': id,
       'date': Ui.todayKey(),
-      'ts': DateTime.now().millisecondsSinceEpoch,
+      'ts': now,
     });
-    if (payment == 'Cash') {
-      await _setCash(cashBalance + amount);
-    } else {
+    final isCash = payment == 'Cash';
+    await _postLedger(
+      kind: 'print',
+      cat: 'printing',
+      cashDelta: isCash ? amount : 0,
+      profitDelta: amount,
+      amount: amount,
+      udhar: isCash ? 0 : amount,
+      ref: 'PRT-$id',
+      recordId: id,
+      customer: customer,
+      phone: phone,
+      desc: '$type × $pages — $customer',
+    );
+    if (!isCash) {
       await saveCustomer(
         name: customer,
         phone: phone,
@@ -1013,12 +1618,43 @@ class ShopStore extends ChangeNotifier {
     return invoiceNumber(today, nextInvoiceSeq(todays, today));
   }
 
-  /// Creates a mixed invoice: stock + printing + service lines in ONE
-  /// invoice. Load and Online are NOT invoice lines (own screens).
+  /// Provider account for an online invoice line, from its [provider]
+  /// field or its name ('Jazz…' → JazzCash, 'Easypaisa…' → Easypaisa,
+  /// 'UBL…' → UBL, '…Khyber…' → Bank of Khyber).
+  String _onlineProviderFor(InvoiceLine line, String pocket) {
+    final p = (line.provider ?? '').trim();
+    if (p.isNotEmpty) return p;
+    final n = line.name;
+    if (n.contains('Jazz')) return 'JazzCash';
+    if (n.contains('Easypaisa')) return 'Easypaisa';
+    if (n.contains('UBL')) return 'UBL';
+    if (n.contains('Khyber') || n.contains('BoK')) return 'Bank of Khyber';
+    if (pocket != 'Cash' && pocket != 'Udhar') return pocket;
+    return 'Easypaisa';
+  }
+
+  static bool _isPrintServiceName(String name) => RegExp(
+    r'photocopy|photo|b&w|colour|color|id card|print',
+    caseSensitive: false,
+  ).hasMatch(name);
+
+  /// Creates a mixed invoice: stock + printing + service + online +
+  /// recharge lines in ONE invoice.
   ///
-  /// Effects on save: stock down per stock line; Cash / the picked online
-  /// account up by Paid now; Balance Due up by (Total − Paid); service
-  /// and linked-print lines create Pending to-dos. Returns the invoice
+  /// Money (one ledger row per group, all linked by invoiceNo):
+  /// * product / service / printing groups — Paid-now share into the
+  ///   picked pocket (Cash or an online account — money INTO an account
+  ///   is never blocked), the rest Udhar;
+  /// * online Send lines — the full transfer leg moves the provider
+  ///   account, only the Paid share of the fee is cash in;
+  /// * recharge lines — a load_sell per line (Load down by the full
+  ///   deducted amount, Cash up by the Paid share only, rest Udhar).
+  /// An online Send line the provider cannot cover refuses the WHOLE
+  /// invoice before anything is saved (exact insufficient-funds error).
+  ///
+  /// Printing lines ALSO create a 'printing' history record; service
+  /// lines create Pending orders + to-dos as before. Stock goes down per
+  /// stock line; Balance Due up by (Total − Paid). Returns the invoice
   /// number. Throws when paid > total.
   Future<String> createInvoice({
     required List<InvoiceLine> lines,
@@ -1033,9 +1669,20 @@ class ShopStore extends ChangeNotifier {
     if (paidNow > totals.total + 0.01) {
       throw ArgumentError('Paid now cannot be more than the total.');
     }
+    // Insufficient funds first: an online SEND line takes money OUT of
+    // the provider account — refuse the whole invoice before anything
+    // is saved. Money paid INTO an account is never refused.
+    for (final line in lines) {
+      if (line.kind != 'online') continue;
+      if (line.name.toLowerCase().contains('withdraw')) continue;
+      final provider = _onlineProviderFor(line, pocket);
+      final txnAmt = line.txnAmount ?? line.price;
+      _requireOnlineFunds(provider, txnAmt);
+    }
     final number = nextInvoiceNumberForToday();
     final date = Ui.todayKey();
     final now = DateTime.now().millisecondsSinceEpoch;
+    final isCashPocket = pocket == 'Cash';
     await add('invoices', {
       'number': number,
       'customer': customer,
@@ -1049,6 +1696,9 @@ class ShopStore extends ChangeNotifier {
               'price': l.price,
               'qty': l.qty,
               'total': l.total,
+              'provider': l.provider,
+              'txnAmount': l.txnAmount,
+              'productId': l.productId,
             },
           )
           .toList(),
@@ -1060,26 +1710,67 @@ class ShopStore extends ChangeNotifier {
       'date': date,
       'ts': now,
     });
+    // Groups for the Paid-now split (proportional to group totals).
+    double sumKind(String kind) =>
+        lines.where((l) => l.kind == kind).fold(0.0, (a, l) => a + l.total);
+    final prodTotal = sumKind('product');
+    final prodProfit = lines
+        .where((l) => l.kind == 'product')
+        .fold(0.0, (a, l) => a + l.total); // no buy cost stored: margin = price
+    final svcTotal = sumKind('service');
+    final printTotal = sumKind('printing');
+    final onlineFeeTotal = lines
+        .where((l) => l.kind == 'online')
+        .fold(0.0, (a, l) => a + (l.txnAmount != null ? l.price : l.total));
+    final rchTotal = sumKind('recharge');
+    final rchCommTotal = lines
+        .where((l) => l.kind == 'recharge')
+        .fold(0.0, (a, l) => a + rechargeCommissionFor(l.total));
+    final groups = <({String cat, double total, double profit})>[];
+    if (prodTotal > 0) {
+      groups.add((cat: 'sales', total: prodTotal, profit: prodProfit));
+    }
+    if (svcTotal > 0) {
+      groups.add((cat: 'services', total: svcTotal, profit: svcTotal));
+    }
+    if (printTotal > 0) {
+      groups.add((cat: 'printing', total: printTotal, profit: printTotal));
+    }
+    if (onlineFeeTotal > 0) {
+      groups.add((
+        cat: 'online',
+        total: onlineFeeTotal,
+        profit: onlineFeeTotal,
+      ));
+    }
+    if (rchTotal > 0) {
+      groups.add((cat: 'load', total: rchTotal, profit: rchCommTotal));
+    }
+    final alloc = allocPaid(groups, paidNow);
+    double allocPaidFor(String cat) =>
+        alloc.where((a) => a.cat == cat).firstOrNull?.paid ?? 0;
+    // Sale records + stock / orders / to-dos / printing history.
+    // Online + recharge lines get their sale records in their own
+    // sections below (with ET- / RCH- ids) — not here, never twice.
     for (final line in lines) {
-      final tp = turnoverProfitFor(
-        kind: line.kind,
-        amount: line.total,
-        buy: 0,
-        sell: line.price,
-        qty: line.qty,
-      );
-      await createSale({
+      if (line.kind == 'online' || line.kind == 'recharge') continue;
+      final profit = switch (line.kind) {
+        'product' => line.total,
+        'service' || 'printing' => line.total,
+        _ => line.total,
+      };
+      await _addSaleRecord({
         'type': line.kind,
         'desc': line.name,
         'customer': customer,
         'phone': phone,
         'amount': line.total,
-        'profit': line.kind == 'product'
-            ? tp.profit
-            : line.total, // service/printing: whole fee is earning
+        'profit': profit,
         'qty': line.qty,
         'payment': pocket,
         'invoice': number,
+        'invoiceNo': number,
+        'productId': line.productId,
         'date': date,
         'ts': now,
       });
@@ -1096,19 +1787,188 @@ class ShopStore extends ChangeNotifier {
           'balance': line.total,
           'status': 'Pending',
           'payment': pocket,
+          'invoiceNo': number,
           'date': date,
           'ts': now,
         });
         final order = col('orders').firstWhere((o) => o['id'] == orderId);
         await addTodoForOrder(order);
       }
-    }
-    if (paidNow > 0) {
-      if (pocket == 'Cash') {
-        await _setCash(cashBalance + paidNow);
-      } else if (pocket != 'Udhar') {
-        await _setAccountBalance(pocket, onlineBalance(pocket) + paidNow);
+      if (line.kind == 'printing' ||
+          (line.kind == 'service' && _isPrintServiceName(line.name))) {
+        await add('printing', {
+          'ptype': line.name,
+          'desc': line.name,
+          'pages': line.qty,
+          'rate': line.qty > 0 ? line.total / line.qty : line.total,
+          'total': line.total,
+          'customer': customer,
+          'phone': phone,
+          'kind': customer.isNotEmpty ? 'linked' : 'small',
+          'status': customer.isNotEmpty ? 'Pending' : 'Done',
+          'payment': pocket,
+          'invoiceNo': number,
+          'source': 'Invoice $number',
+          'date': date,
+          'ts': now,
+        });
       }
+    }
+    // Ledger: one row per product / service / printing group.
+    for (final a in alloc) {
+      if (a.total <= 0) continue;
+      if (a.cat == 'online' || a.cat == 'load') continue;
+      await _postLedger(
+        kind: 'sale',
+        cat: a.cat,
+        date: date,
+        cashDelta: isCashPocket ? a.paid : 0,
+        accountDelta: isCashPocket || pocket == 'Udhar'
+            ? const {}
+            : {pocket: a.paid},
+        profitDelta: a.profit,
+        amount: a.total,
+        udhar: a.udhar,
+        account: isCashPocket ? '' : pocket,
+        pocket: pocket,
+        ref: 'INV-$number',
+        invoiceNo: number,
+        customer: customer,
+        phone: phone,
+        desc: 'Invoice $number — ${a.cat}',
+      );
+    }
+    // Ledger: online lines, one row each (full transfer leg).
+    final onlineLines = lines.where((l) => l.kind == 'online').toList();
+    final onPaid = allocPaidFor('online');
+    var onPaidUsed = 0.0;
+    for (var idx = 0; idx < onlineLines.length; idx++) {
+      final line = onlineLines[idx];
+      final isWithdraw = line.name.toLowerCase().contains('withdraw');
+      final provider = _onlineProviderFor(line, pocket);
+      final txnAmt = line.txnAmount ?? line.price;
+      final fee = line.txnAmount != null
+          ? line.price
+          : onlineFeeFor(line.price, 10);
+      final feeShare = onlineFeeTotal > 0
+          ? (idx == onlineLines.length - 1
+                ? roundMoney(onPaid - onPaidUsed)
+                : roundMoney(onPaid * fee / onlineFeeTotal))
+          : 0.0;
+      onPaidUsed = roundMoney(onPaidUsed + feeShare);
+      final fx = onlineTxnEffects(
+        kind: isWithdraw ? 'withdraw' : 'send',
+        amount: txnAmt,
+        fee: fee,
+      );
+      // Cash leg uses the PAID share of the fee (the rest is Udhar);
+      // the transfer leg itself always moves in full.
+      final cashLeg = isWithdraw
+          ? roundMoney(-txnAmt + feeShare)
+          : roundMoney(txnAmt + feeShare);
+      final now2 = DateTime.now().millisecondsSinceEpoch;
+      final recId = await add('etxns', {
+        'provider': provider,
+        'type': isWithdraw ? 'withdraw' : 'send',
+        'amount': txnAmt,
+        'comm': fee,
+        'commission': fee,
+        'customer': customer,
+        'phone': phone,
+        'invoiceNo': number,
+        'date': date,
+        'ts': now2,
+      });
+      await _postLedger(
+        kind: isWithdraw ? 'online_withdraw' : 'online_send',
+        cat: 'online',
+        date: date,
+        cashDelta: cashLeg,
+        accountDelta: {provider: fx.accountDelta},
+        profitDelta: fee,
+        amount: txnAmt,
+        udhar: roundMoney(fee - feeShare),
+        account: provider,
+        pocket: provider,
+        ref: 'ET-$recId',
+        recordId: recId,
+        invoiceNo: number,
+        customer: customer,
+        phone: phone,
+        desc:
+            '$provider ${isWithdraw ? 'withdraw' : 'send'} Rs '
+            '${txnAmt.toStringAsFixed(0)} — Invoice $number',
+      );
+      await _addSaleRecord({
+        'id': 'ET-$recId',
+        'type': 'online',
+        'desc': '${line.name} Rs ${txnAmt.toStringAsFixed(0)}',
+        'customer': customer,
+        'phone': phone,
+        'amount': fee,
+        'profit': fee,
+        'payment': pocket,
+        'invoice': number,
+        'invoiceNo': number,
+        'etxnId': recId,
+        'date': date,
+        'ts': now2,
+      });
+    }
+    // Ledger: recharge lines, one load_sell row each.
+    final rchLines = lines.where((l) => l.kind == 'recharge').toList();
+    final ldPaid = allocPaidFor('load');
+    var ldPaidUsed = 0.0;
+    for (var idx = 0; idx < rchLines.length; idx++) {
+      final line = rchLines[idx];
+      final amt = line.total;
+      final comm = rechargeCommissionFor(amt);
+      final network = line.provider ?? line.name.replaceAll(' Recharge', '');
+      final share = rchTotal > 0
+          ? (idx == rchLines.length - 1
+                ? roundMoney(ldPaid - ldPaidUsed)
+                : roundMoney(ldPaid * amt / rchTotal))
+          : 0.0;
+      ldPaidUsed = roundMoney(ldPaidUsed + share);
+      final saleId = 'RCH-${newId('rch')}';
+      await _addSaleRecord({
+        'id': saleId,
+        'type': 'recharge',
+        'desc': '$network Rs ${amt.toStringAsFixed(0)}',
+        'customer': customer,
+        'phone': phone,
+        'amount': amt,
+        'profit': comm,
+        'network': network,
+        'payment': pocket,
+        'invoice': number,
+        'invoiceNo': number,
+        'date': date,
+        'ts': now,
+      });
+      await _postLedger(
+        kind: 'load_sell',
+        cat: 'load',
+        date: date,
+        cashDelta: isCashPocket ? share : 0,
+        accountDelta: isCashPocket || pocket == 'Udhar'
+            ? const {}
+            : {pocket: share},
+        loadDelta: {network: -roundMoney(amt - comm)},
+        profitDelta: comm,
+        amount: amt,
+        udhar: roundMoney(amt - share),
+        company: network,
+        pocket: pocket,
+        ref: saleId,
+        recordId: saleId,
+        invoiceNo: number,
+        customer: customer,
+        phone: phone,
+        desc:
+            '$network recharge Rs ${amt.toStringAsFixed(0)} — '
+            'Invoice $number',
+      );
     }
     if (customer.isNotEmpty) {
       await saveCustomer(
@@ -1132,18 +1992,31 @@ class ShopStore extends ChangeNotifier {
         .firstOrNull;
     if (row == null) throw ArgumentError('Customer not found.');
     final bal = (row['balance'] as num?)?.toDouble() ?? 0;
-    final paid = amount.clamp(0, bal);
+    final paid = amount.clamp(0, bal).toDouble();
     await update('customers', customerId, {
       'balance': roundMoney(bal - paid),
       'lastPayment': 'Cash',
       'lastVisit': Ui.todayKey(),
     });
-    await _setCash(cashBalance + paid);
+    await _postLedger(
+      kind: 'udhar_pay',
+      cat: 'udhar',
+      cashDelta: paid,
+      amount: paid,
+      ref: 'UDH-$customerId-${DateTime.now().millisecondsSinceEpoch}',
+      recordId: customerId,
+      customer: (row['name'] as String?) ?? '',
+      phone: (row['phone'] as String?) ?? '',
+      desc: 'Udhar payment received',
+    );
     return roundMoney(bal - paid);
   }
 
   /// One-khata customer profile: spent split by category, ONE Balance Due
-  /// total, last visit, pending jobs.
+  /// total, last visit, pending jobs. A completion sale for an
+  /// invoice-born order is skipped — the invoice sale already counted
+  /// that charge, so counting the remainder again would double Total
+  /// Spent.
   Map<String, dynamic> customerProfile(String customerId) {
     final row = col('customers')
         .where((c) => c['id'] == customerId)
@@ -1162,6 +2035,13 @@ class ShopStore extends ChangeNotifier {
       if ((s['customer'] as String?) != name &&
           (s['phone'] as String?) != phone) {
         continue;
+      }
+      final orderId = (s['orderId'] as String?) ?? '';
+      if (orderId.isNotEmpty) {
+        final order = col('orders')
+            .where((o) => o['id'] == orderId)
+            .firstOrNull;
+        if (((order?['invoiceNo'] as String?) ?? '').isNotEmpty) continue;
       }
       final amt = (s['amount'] as num?)?.toDouble() ?? 0;
       switch (s['type']) {
@@ -1206,9 +2086,9 @@ class ShopStore extends ChangeNotifier {
   // ---------- Phase 4 — Reports + Cash Close ----------
 
   /// Category report for a date range, optionally filtered by customer
-  /// name/phone and payment pocket. Categories: Sales, Printing, Services,
-  /// Load, Online. Each: earned (profit), cash received, udhar given,
-  /// commission/fee earned.
+  /// name/phone and payment pocket. Read from the ledger (the one money
+  /// truth). Categories: Sales, Printing, Services, Load, Online. Each:
+  /// earned (profit), cash received, udhar given, commission/fee earned.
   Map<String, Map<String, double>> categoryReport({
     required String from,
     required String to,
@@ -1247,37 +2127,39 @@ class ShopStore extends ChangeNotifier {
         'commission': 0,
       },
     };
-    String catFor(String type) => switch (type) {
-      'product' => 'Sales',
+    String? catFor(String cat) => switch (cat) {
+      'sales' => 'Sales',
       'printing' => 'Printing',
-      'service' => 'Services',
+      'services' => 'Services',
       'load' => 'Load',
-      'online' || 'recharge' => 'Online',
-      _ => 'Sales',
+      'online' => 'Online',
+      _ => null,
     };
-    for (final s in col('sales')) {
-      final d = (s['date'] as String?) ?? '';
+    for (final t in moneyTxns) {
+      final d = (t['date'] as String?) ?? '';
       if (d.compareTo(from) < 0 || d.compareTo(to) > 0) continue;
+      final cat = catFor((t['cat'] as String?) ?? '');
+      if (cat == null) continue;
       if (customer.isNotEmpty) {
-        final name = (s['customer'] as String?) ?? '';
-        final ph = (s['phone'] as String?) ?? '';
+        final name = (t['customer'] as String?) ?? '';
+        final ph = (t['phone'] as String?) ?? '';
         if (!name.toLowerCase().contains(customer.toLowerCase()) &&
             !ph.contains(customer)) {
           continue;
         }
       }
-      final pay = (s['payment'] as String?) ?? '';
+      final pay = (t['pocket'] as String?) ?? '';
       if (payment.isNotEmpty && pay != payment) continue;
-      final cat = catFor((s['type'] as String?) ?? '');
       final row = cats[cat]!;
-      final amt = (s['amount'] as num?)?.toDouble() ?? 0;
-      final profit = (s['profit'] as num?)?.toDouble() ?? 0;
+      final profit = _num(t, 'profitDelta');
       row['earned'] = row['earned']! + profit;
-      if (pay == 'Udhar') {
-        row['udhar'] = row['udhar']! + amt;
-      } else {
-        row['cash'] = row['cash']! + amt;
-      }
+      final cashIn =
+          (_num(t, 'cashDelta') > 0 ? _num(t, 'cashDelta') : 0) +
+          _deltaMap(t['accountDelta']).values
+              .where((v) => v > 0)
+              .fold(0.0, (a, v) => a + v);
+      row['cash'] = row['cash']! + cashIn;
+      row['udhar'] = row['udhar']! + _num(t, 'udhar');
       if (cat == 'Load' || cat == 'Online') {
         row['commission'] = row['commission']! + profit;
       }
@@ -1285,15 +2167,17 @@ class ShopStore extends ChangeNotifier {
     return cats;
   }
 
-  /// Cash Close for today, computed from live balances (Buy Load is
-  /// already reflected in cash/load — it is NOT subtracted again).
-  /// Saves a cashDays record and carries the closing cash as tomorrow's
-  /// opening. Returns null when the day is already closed.
+  /// Cash Close for today, computed from the day's ledger rows (every
+  /// kind counts: Udhar payments received, sale receipts into online
+  /// accounts, expenses from online accounts, cash-in, openings).
+  /// Closing only saves a snapshot — it NEVER overwrites balances (the
+  /// ledger is the truth). Returns null when the day is already closed.
   Future<Map<String, dynamic>?> closeDay() async {
     final today = Ui.todayKey();
     if (col('cashDays').any((d) => d['date'] == today)) return null;
+    final open = dayOpening(today);
     final close = cashClose(
-      cashStarted: cashOpening,
+      cashStarted: (open['cash'] as num).toDouble(),
       closingCash: cashBalance,
       loadTotal: loadTotal(),
       onlineTotal: onlineTotal(),
@@ -1305,8 +2189,9 @@ class ShopStore extends ChangeNotifier {
         .map(
           (a) => {
             'name': a['name'],
-            'started': (a['opening'] as num?)?.toDouble() ?? 0,
-            'now': (a['balance'] as num?)?.toDouble() ?? 0,
+            'started':
+                ((open['accounts'] as Map)[a['name']] as num?)?.toDouble() ?? 0,
+            'now': onlineBalance((a['name'] as String?) ?? ''),
           },
         )
         .toList();
@@ -1331,12 +2216,1453 @@ class ShopStore extends ChangeNotifier {
       'ts': DateTime.now().millisecondsSinceEpoch,
     };
     await add('cashDays', record);
-    // Carry closing cash as tomorrow's opening. Load / online balances
-    // carry themselves — they are live balances, not daily figures.
-    money['cashOpening'] = close.closingCash;
-    await _saveProfileDoc();
     notifyListeners();
     return record;
+  }
+
+  // ---------- Cash In ----------
+
+  /// Cash In — money from another source (e.g. personal money). Posts
+  /// one `cash_in` ledger row (profit = amount, counts as Earned), a
+  /// Sales record "Cash In — <source>", raises the chosen pocket and
+  /// Total. Deletable via deleteRecord('sales', id) with full reversal.
+  /// Returns the sale record id.
+  Future<String> addCashIn({
+    required String source,
+    required double amount,
+    String pocket = 'Cash',
+    String date = '',
+    String note = '',
+  }) async {
+    final src = source.trim();
+    if (src.isEmpty) {
+      throw ArgumentError('Enter the source — e.g. Personal money');
+    }
+    if (amount <= 0) throw ArgumentError('Amount must be more than 0.');
+    final d = date.isEmpty ? Ui.todayKey() : date;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final id = newId('ci');
+    final desc =
+        'Cash In — $src${note.trim().isNotEmpty ? ' · ${note.trim()}' : ''}';
+    final saleId = await _addSaleRecord({
+      'id': 'CI-$id',
+      'type': 'cash_in',
+      'desc': desc,
+      'customer': '',
+      'phone': '',
+      'amount': amount,
+      'profit': amount,
+      'payment': pocket,
+      'date': d,
+      'ts': now,
+    });
+    final isCash = pocket == 'Cash';
+    await _postLedger(
+      kind: 'cash_in',
+      cat: 'cash_in',
+      date: d,
+      cashDelta: isCash ? amount : 0,
+      accountDelta: isCash ? const {} : {pocket: amount},
+      profitDelta: amount,
+      amount: amount,
+      account: isCash ? '' : pocket,
+      pocket: pocket,
+      ref: 'CI-$id',
+      recordId: saleId,
+      desc: desc,
+    );
+    return saleId;
+  }
+
+  // ---------- Monthly shop expenses ----------
+
+  /// Monthly shop expenses live in the profile doc under
+  /// 'monthlyShopExpenses': [{id, name, amount, paid: {monthKey:
+  /// expenseRecordId}}]. Payments are normal expense records.
+  List<Map<String, dynamic>> get monthlyShopExpenses {
+    final list = profile['monthlyShopExpenses'];
+    if (list is List) {
+      return list.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+    }
+    return [];
+  }
+
+  /// Adds a monthly expense definition. Refuses a duplicate name.
+  Future<void> addMonthlyShopExpense({
+    required String name,
+    required double amount,
+  }) async {
+    final clean = name.trim();
+    if (clean.isEmpty) throw ArgumentError('Enter a name.');
+    if (amount <= 0) throw ArgumentError('Amount must be more than 0.');
+    final list = monthlyShopExpenses;
+    if (list.any(
+      (e) =>
+          ((e['name'] as String?) ?? '').toLowerCase() == clean.toLowerCase(),
+    )) {
+      throw ArgumentError('An expense named "$clean" already exists.');
+    }
+    list.add({
+      'id': newId('mse'),
+      'name': clean,
+      'amount': amount,
+      'paid': <String, dynamic>{},
+    });
+    profile['monthlyShopExpenses'] = list;
+    await _saveProfileDoc();
+    notifyListeners();
+  }
+
+  /// Removes a monthly expense definition. Past payment records stay.
+  Future<void> removeMonthlyShopExpense(String id) async {
+    final list = monthlyShopExpenses;
+    list.removeWhere((e) => e['id'] == id);
+    profile['monthlyShopExpenses'] = list;
+    await _saveProfileDoc();
+    notifyListeners();
+  }
+
+  /// Marks this month's payment as paid: creates a normal expense from
+  /// [pocket] (with the insufficient-funds check when the pocket is
+  /// online) and records paid[monthKey]. Returns the expense record id,
+  /// or the existing one when already paid this month, or null when the
+  /// definition does not exist.
+  Future<String?> markMonthlyPaid(String id, {String pocket = 'Cash'}) async {
+    final list = monthlyShopExpenses;
+    final i = list.indexWhere((e) => e['id'] == id);
+    if (i < 0) return null;
+    final monthKey = Ui.monthKey();
+    final paid = Map<String, dynamic>.from(
+      (list[i]['paid'] as Map?) ?? <String, dynamic>{},
+    );
+    if (paid[monthKey] is String) return paid[monthKey] as String;
+    final expenseId = await addExpensePocket(
+      desc: (list[i]['name'] as String?) ?? 'Monthly expense',
+      amount: (list[i]['amount'] as num?)?.toDouble() ?? 0,
+      pocket: pocket,
+      category: 'Monthly',
+    );
+    paid[monthKey] = expenseId;
+    list[i]['paid'] = paid;
+    profile['monthlyShopExpenses'] = list;
+    await _saveProfileDoc();
+    notifyListeners();
+    return expenseId;
+  }
+
+  /// Unmarks a month's payment: deletes that month's payment expense
+  /// (reversing the money) and clears paid[monthKey].
+  Future<void> unmarkMonthlyPaid(String id, String monthKey) async {
+    final list = monthlyShopExpenses;
+    final i = list.indexWhere((e) => e['id'] == id);
+    if (i < 0) return;
+    final paid = Map<String, dynamic>.from(
+      (list[i]['paid'] as Map?) ?? <String, dynamic>{},
+    );
+    final expenseId = paid[monthKey];
+    if (expenseId is String) {
+      await deleteRecord('expenses', expenseId);
+      paid.remove(monthKey);
+      list[i]['paid'] = paid;
+      profile['monthlyShopExpenses'] = list;
+      await _saveProfileDoc();
+      notifyListeners();
+    }
+  }
+
+  /// (paid, total) monthly expense definitions for [monthKey].
+  ({int paid, int total}) monthlyPaidCount(String monthKey) {
+    final list = monthlyShopExpenses;
+    var paidCount = 0;
+    for (final e in list) {
+      final paid = (e['paid'] as Map?) ?? {};
+      if (paid[monthKey] is String) paidCount++;
+    }
+    return (paid: paidCount, total: list.length);
+  }
+
+  /// Unpaid monthly shop expenses for [monthKey].
+  double unpaidMonthlyShopExpenses(String monthKey) {
+    var total = 0.0;
+    for (final e in monthlyShopExpenses) {
+      final paid = (e['paid'] as Map?) ?? {};
+      if (paid[monthKey] is! String) {
+        total += (e['amount'] as num?)?.toDouble() ?? 0;
+      }
+    }
+    return roundMoney(total);
+  }
+
+  /// Secondary Total = Total Money − this month's unpaid monthly shop
+  /// expenses (the "With expenses" dashboard view).
+  double secondaryTotal() =>
+      roundMoney(totalMoneyNow() - unpaidMonthlyShopExpenses(Ui.monthKey()));
+
+  // ---------- Dashboard view + fonts (persist only; UI owns presentation) ----------
+
+  String get dashboardView =>
+      (profile['dashboardView'] as String?) ?? 'current';
+
+  String get fontFamily => (profile['fontFamily'] as String?) ?? 'Poppins';
+
+  Future<void> setDashboardView(String v) async {
+    profile['dashboardView'] = v == 'expenses' ? 'expenses' : 'current';
+    await _saveProfileDoc();
+    notifyListeners();
+  }
+
+  Future<void> setFontFamily(String f) async {
+    profile['fontFamily'] =
+        const ['Poppins', 'Syne', 'Outfit', 'Inter', 'System'].contains(f)
+        ? f
+        : 'Poppins';
+    await _saveProfileDoc();
+    notifyListeners();
+  }
+
+  // ---------- Printing services (flat price list) ----------
+
+  /// Group of a printing service name: 'Photo' | 'Colour' | 'B&W' | ''.
+  /// Photo: names containing Photo / Glossy / Passport. Colour: names
+  /// starting with Color / Colour. B&W: names starting with B&W, or
+  /// exactly 'Photocopy'.
+  String printGroupOf(String serviceName) {
+    final n = serviceName.toLowerCase();
+    // 'Photocopy' contains 'photo' — the exact match must win over the
+    // Photo contains-check, or it would land in the wrong group.
+    if (n == 'photocopy') return 'B&W';
+    if (n.contains('photo') || n.contains('glossy') || n.contains('passport')) {
+      return 'Photo';
+    }
+    if (n.startsWith('color') || n.startsWith('colour')) return 'Colour';
+    if (n.startsWith('b&w')) return 'B&W';
+    return '';
+  }
+
+  /// Printing services (cat 'Printing'), in Photo / Colour / B&W order.
+  List<Map<String, dynamic>> printingServices() {
+    const order = {'Photo': 0, 'Colour': 1, 'B&W': 2, '': 3};
+    final list = services
+        .where((s) => (s['cat'] as String?) == 'Printing')
+        .toList();
+    list.sort(
+      (a, b) => order[printGroupOf((a['name'] as String?) ?? '')]!.compareTo(
+        order[printGroupOf((b['name'] as String?) ?? '')]!,
+      ),
+    );
+    return list;
+  }
+
+  /// Every service that is NOT printing.
+  List<Map<String, dynamic>> nonPrintingServices() =>
+      services.where((s) => (s['cat'] as String?) != 'Printing').toList();
+
+  /// Flat per-unit price of a service from the Services List, 0 when the
+  /// service is missing.
+  double printRateForService(String serviceName) {
+    final row = services
+        .where((s) => (s['name'] as String?) == serviceName)
+        .firstOrNull;
+    return (row?['price'] as num?)?.toDouble() ?? 0;
+  }
+
+  /// Makes sure the real printing price list exists: adds any missing
+  /// printing service by name (never duplicates), moves Scanning to
+  /// 'Online Services' when it sits in 'Printing', and removes the old
+  /// duplicates 'B&W A4 Print' / 'Colour A4 Print' when 'B&W print L' /
+  /// 'Color Printing L' exists. Called in init().
+  Future<void> ensurePrintingServices() async {
+    var changed = false;
+    for (final (name, cat, price) in kSeedServices) {
+      if (cat != 'Printing' && name != 'Scanning') continue;
+      if (services.any((s) => (s['name'] as String?) == name)) continue;
+      services.add({
+        'id': newId('sv'),
+        'name': name,
+        'cat': cat,
+        'price': price,
+      });
+      changed = true;
+    }
+    for (final s in services) {
+      if ((s['name'] as String?) == 'Scanning' &&
+          (s['cat'] as String?) == 'Printing') {
+        s['cat'] = 'Online Services';
+        changed = true;
+      }
+    }
+    final hasBwL = services.any((s) => (s['name'] as String?) == 'B&W print L');
+    final hasColL = services.any(
+      (s) => (s['name'] as String?) == 'Color Printing L',
+    );
+    final before = services.length;
+    services.removeWhere(
+      (s) =>
+          ((s['name'] as String?) == 'B&W A4 Print' && hasBwL) ||
+          ((s['name'] as String?) == 'Colour A4 Print' && hasColL),
+    );
+    if (services.length != before) changed = true;
+    if (changed) {
+      await _saveProfileDoc();
+      notifyListeners();
+    }
+  }
+
+  // ---------- Deletes (by linked record id, with full reversal) ----------
+
+  Map<String, dynamic>? _byId(String coll, String id) =>
+      col(coll).where((r) => (r['id'] as String?) == id).firstOrNull;
+
+  Map<String, dynamic>? _findInvoice(String numberOrId) =>
+      col('invoices')
+          .where((i) => i['number'] == numberOrId || i['id'] == numberOrId)
+          .firstOrNull;
+
+  /// Deletes a record AND all its ledger rows (by ref / recordId /
+  /// invoiceNo) AND reverses stock qty / Balance Due / customer spent
+  /// where relevant, then notifies. Deleting a Customer / Stock item /
+  /// Service never deletes its invoices or sales. Deleting an invoice
+  /// also removes its linked sale records, print jobs, service orders
+  /// and to-dos. A deleted id is tombstoned so a Firestore snapshot
+  /// cannot resurrect it.
+  Future<void> deleteRecord(String coll, String id) async {
+    final removedIds = <String>{id};
+    Future<void> rm(String c, String rid) async {
+      removedIds.add(rid);
+      await remove(c, rid);
+    }
+
+    Future<void> rmLedgerWhere(bool Function(Map<String, dynamic>) test) async {
+      for (final t in List.of(moneyTxns.where(test))) {
+        await rm('moneyTxns', t['id'] as String);
+      }
+    }
+
+    Future<void> rmSalesWhere(bool Function(Map<String, dynamic>) test) async {
+      for (final s in List.of(col('sales').where(test))) {
+        await rm('sales', s['id'] as String);
+      }
+    }
+
+    /// Removes an order's completion sale + its ledger rows + its to-do
+    /// + the order itself.
+    Future<void> deleteOrderLinks(String orderId) async {
+      for (final s in List.of(
+        col('sales').where((s) => s['orderId'] == orderId),
+      )) {
+        final saleId = s['id'] as String;
+        await rmLedgerWhere(
+          (t) =>
+              (t['recordId'] as String?) == saleId ||
+              (t['ref'] as String?) == 'SL-$saleId',
+        );
+        await rm('sales', saleId);
+      }
+      for (final td in List.of(
+        col('todos').where((t) => t['orderId'] == orderId),
+      )) {
+        await rm('todos', td['id'] as String);
+      }
+      await rm('orders', orderId);
+    }
+
+    switch (coll) {
+      case 'invoices':
+        {
+          final inv = _findInvoice(id);
+          if (inv == null) break;
+          final number = (inv['number'] as String?) ?? (inv['id'] as String);
+          final lines = (inv['lines'] as List?) ?? [];
+          for (final l in lines) {
+            final lm = Map<String, dynamic>.from(l as Map);
+            if (lm['kind'] == 'product' && lm['productId'] != null) {
+              await adjustStock(
+                lm['productId'] as String,
+                (lm['qty'] as num?)?.toInt() ?? 1,
+              );
+            }
+          }
+          for (final o in List.of(
+            col('orders').where((o) => (o['invoiceNo'] as String?) == number),
+          )) {
+            await deleteOrderLinks(o['id'] as String);
+          }
+          await rmSalesWhere(
+            (s) =>
+                (s['invoice'] as String?) == number ||
+                (s['invoiceNo'] as String?) == number,
+          );
+          for (final j in List.of(
+            col('printing').where((j) => (j['invoiceNo'] as String?) == number),
+          )) {
+            await rm('printing', j['id'] as String);
+          }
+          for (final e in List.of(
+            col('etxns').where((e) => (e['invoiceNo'] as String?) == number),
+          )) {
+            await rm('etxns', e['id'] as String);
+          }
+          for (final td in List.of(
+            col('todos').where((t) => (t['invoiceNo'] as String?) == number),
+          )) {
+            await rm('todos', td['id'] as String);
+          }
+          await rmLedgerWhere((t) => (t['invoiceNo'] as String?) == number);
+          await _reverseCustomer(
+            (inv['customer'] as String?) ?? '',
+            (inv['phone'] as String?) ?? '',
+            _num(inv, 'due'),
+            _num(inv, 'total'),
+          );
+          await rm('invoices', inv['id'] as String);
+        }
+      case 'sales':
+        {
+          final sale = _byId('sales', id);
+          if (sale == null) break;
+          final hasInvoice =
+              ((sale['invoice'] as String?) ?? '').isNotEmpty ||
+              ((sale['invoiceNo'] as String?) ?? '').isNotEmpty;
+          if (hasInvoice) {
+            // Money stays with the invoice (it still charges the
+            // customer); only the history row goes.
+            await rm('sales', id);
+            break;
+          }
+          await rmLedgerWhere(
+            (t) =>
+                (t['recordId'] as String?) == id || (t['ref'] as String?) == id,
+          );
+          final type = (sale['type'] as String?) ?? '';
+          if (type == 'product' && sale['productId'] != null) {
+            await adjustStock(
+              sale['productId'] as String,
+              (sale['qty'] as num?)?.toInt() ?? 1,
+            );
+          }
+          final printJobId = (sale['printJobId'] as String?) ?? '';
+          if (printJobId.isNotEmpty) {
+            await rmLedgerWhere(
+              (t) =>
+                  (t['ref'] as String?) == 'PRT-$printJobId' ||
+                  (t['recordId'] as String?) == printJobId,
+            );
+            final job = _byId('printing', printJobId);
+            if (job != null &&
+                (job['invoiceNo'] as String? ?? '').isEmpty &&
+                (job['payment'] as String?) != 'Cash') {
+              await _reverseCustomer(
+                (job['customer'] as String?) ?? '',
+                (job['phone'] as String?) ?? '',
+                _num(job, 'amount'),
+                _num(job, 'amount'),
+              );
+            }
+            await rm('printing', printJobId);
+          }
+          if (id.startsWith('ET-')) {
+            await rm('etxns', id.substring(3));
+          }
+          final loadTxnId = (sale['loadTxnId'] as String?) ?? '';
+          if (loadTxnId.isNotEmpty) {
+            await rmLedgerWhere(
+              (t) =>
+                  (t['recordId'] as String?) == loadTxnId ||
+                  (t['ref'] as String?) == 'SELL-$loadTxnId' ||
+                  (t['ref'] as String?) == 'LD-$loadTxnId',
+            );
+            await rm('loadTxns', loadTxnId);
+          }
+          await rm('sales', id);
+        }
+      case 'loadTxns':
+        {
+          final rec = _byId('loadTxns', id);
+          if (rec == null) break;
+          var removed = moneyTxns.any(
+            (t) =>
+                (t['recordId'] as String?) == id ||
+                (t['ref'] as String?) == 'PKG-$id' ||
+                (t['ref'] as String?) == 'SELL-$id' ||
+                (t['ref'] as String?) == 'LD-$id',
+          );
+          await rmLedgerWhere(
+            (t) =>
+                (t['recordId'] as String?) == id ||
+                (t['ref'] as String?) == 'PKG-$id' ||
+                (t['ref'] as String?) == 'SELL-$id' ||
+                (t['ref'] as String?) == 'LD-$id',
+          );
+          if (!removed) {
+            // One-row legacy fallback: same company + date + amount.
+            final kind = (rec['kind'] as String?) ?? '';
+            final fuzzy = moneyTxns.where((t) {
+              if (t['date'] != rec['date']) return false;
+              if (kind == 'buy') {
+                return t['kind'] == 'load_buy' &&
+                    t['company'] == rec['company'] &&
+                    (_num(t, 'amount') - _num(rec, 'invested')).abs() < 0.01;
+              }
+              return t['kind'] == 'load_sell' &&
+                  (_num(t, 'amount') - _num(rec, 'given')).abs() < 0.01;
+            }).firstOrNull;
+            if (fuzzy != null) {
+              await rm('moneyTxns', fuzzy['id'] as String);
+              removed = true;
+            }
+          }
+          await rmSalesWhere((s) => s['loadTxnId'] == id);
+          await rm('loadTxns', id);
+        }
+      case 'etxns':
+        {
+          final rec = _byId('etxns', id);
+          if (rec == null) break;
+          var removed = moneyTxns.any(
+            (t) =>
+                (t['recordId'] as String?) == id ||
+                (t['ref'] as String?) == 'ET-$id',
+          );
+          await rmLedgerWhere(
+            (t) =>
+                (t['recordId'] as String?) == id ||
+                (t['ref'] as String?) == 'ET-$id',
+          );
+          if (!removed) {
+            final fuzzy = moneyTxns.where((t) {
+              final k = (t['kind'] as String?) ?? '';
+              return (k == 'online_send' ||
+                      k == 'online_withdraw' ||
+                      k == 'online_deposit') &&
+                  t['account'] == rec['provider'] &&
+                  t['date'] == rec['date'] &&
+                  (_num(t, 'amount') - _num(rec, 'amount')).abs() < 0.01;
+            }).firstOrNull;
+            if (fuzzy != null) await rm('moneyTxns', fuzzy['id'] as String);
+          }
+          await rmSalesWhere((s) => s['id'] == 'ET-$id' || s['etxnId'] == id);
+          await rm('etxns', id);
+        }
+      case 'expenses':
+        {
+          final rec = _byId('expenses', id);
+          if (rec == null) break;
+          await rmLedgerWhere(
+            (t) =>
+                (t['recordId'] as String?) == id ||
+                (t['ref'] as String?) == 'EXP-$id',
+          );
+          // Unmark any monthly payment that pointed at this expense.
+          final monthly = monthlyShopExpenses;
+          var changed = false;
+          for (final e in monthly) {
+            final paid = Map<String, dynamic>.from(
+              (e['paid'] as Map?) ?? <String, dynamic>{},
+            );
+            final keys = paid.keys.where((k) => paid[k] == id).toList();
+            for (final k in keys) {
+              paid.remove(k);
+              changed = true;
+            }
+            e['paid'] = paid;
+          }
+          if (changed) profile['monthlyShopExpenses'] = monthly;
+          await rm('expenses', id);
+        }
+      case 'printing':
+        {
+          final job = _byId('printing', id);
+          if (job == null) break;
+          await rmLedgerWhere(
+            (t) =>
+                (t['recordId'] as String?) == id ||
+                (t['ref'] as String?) == 'PRT-$id',
+          );
+          await rmSalesWhere(
+            (s) => s['printJobId'] == id || s['id'] == 'PRT-$id',
+          );
+          if ((job['invoiceNo'] as String? ?? '').isEmpty &&
+              (job['payment'] as String?) != 'Cash') {
+            await _reverseCustomer(
+              (job['customer'] as String?) ?? '',
+              (job['phone'] as String?) ?? '',
+              _num(job, 'amount'),
+              _num(job, 'amount'),
+            );
+          }
+          await rm('printing', id);
+        }
+      case 'orders':
+        {
+          if (_byId('orders', id) == null) break;
+          await deleteOrderLinks(id);
+        }
+      case 'services':
+        {
+          final svc = services
+              .where((s) => (s['id'] as String?) == id)
+              .firstOrNull;
+          if (svc == null) break;
+          services.removeWhere((s) => (s['id'] as String?) == id);
+          removedIds.add(id);
+        }
+      case 'moneyTxns':
+        await rm('moneyTxns', id);
+      default:
+        {
+          if (_cols.containsKey(coll) && _byId(coll, id) != null) {
+            await rmLedgerWhere(
+              (t) =>
+                  (t['recordId'] as String?) == id ||
+                  (t['ref'] as String?) == id,
+            );
+            await rm(coll, id);
+          }
+        }
+    }
+    _tombstone(removedIds);
+    _refreshDerived();
+    await _saveProfileDoc();
+    notifyListeners();
+  }
+
+  void _tombstone(Iterable<String> ids) {
+    for (final id in ids) {
+      _deletedIds.add(id);
+    }
+    while (_deletedIds.length > 2000) {
+      _deletedIds.remove(_deletedIds.first);
+    }
+    profile['deletedIds'] = _deletedIds.toList();
+  }
+
+  /// Plain-language preview of what [deleteRecord] will do, e.g.
+  /// "Cash − Rs 1,200, Total − Rs 1,200, Profit − Rs 1,200, Stock +2
+  /// back. This cannot be undone."
+  String describeDelete(String coll, String id) {
+    String fmtRs(double v) {
+      final s = rs(v.abs());
+      return s.startsWith('Rs ') ? s.substring(3) : s;
+    }
+
+    String deltaPart(String label, double v) {
+      if (v.abs() < 0.005) return '';
+      return '$label ${v < 0 ? '−' : '+'} Rs ${fmtRs(v)}';
+    }
+
+    String moneyParts(Iterable<Map<String, dynamic>> rows) {
+      // The parts describe the DELETE's effect: the ledger row's deltas
+      // negated (deleting a Rs 1,200 cash sale shows "Cash − Rs 1,200").
+      var cash = 0.0;
+      var load = 0.0;
+      var online = 0.0;
+      var profit = 0.0;
+      for (final t in rows) {
+        cash -= _num(t, 'cashDelta');
+        load -= _deltaMap(t['loadDelta']).values.fold(0.0, (a, v) => a + v);
+        online -= _deltaMap(t['accountDelta']).values
+            .fold(0.0, (a, v) => a + v);
+        profit -= _num(t, 'profitDelta');
+      }
+      final total = cash + load + online;
+      final parts = <String>[
+        deltaPart('Cash', cash),
+        deltaPart('Load', load),
+        deltaPart('Online', online),
+        deltaPart('Total', total),
+        deltaPart('Profit', profit),
+      ].where((p) => p.isNotEmpty).toList();
+      return parts.join(', ');
+    }
+
+    bool closedOn(String date) =>
+        date.isNotEmpty && col('cashDays').any((d) => d['date'] == date);
+
+    String closedWarning(String date) => closedOn(date)
+        ? ' That day is already Closed — its saved closing will no longer match.'
+        : '';
+
+    const undo = ' This cannot be undone.';
+    switch (coll) {
+      case 'invoices':
+        {
+          final inv = _findInvoice(id);
+          if (inv == null) return 'Invoice not found.$undo';
+          final number = (inv['number'] as String?) ?? (inv['id'] as String);
+          final rows = moneyTxns.where(
+            (t) => (t['invoiceNo'] as String?) == number,
+          );
+          final salesCount = col('sales')
+              .where(
+                (s) =>
+                    (s['invoice'] as String?) == number ||
+                    (s['invoiceNo'] as String?) == number,
+              )
+              .length;
+          final printsCount = col('printing')
+              .where((j) => (j['invoiceNo'] as String?) == number)
+              .length;
+          final ordersCount = col('orders')
+              .where((o) => (o['invoiceNo'] as String?) == number)
+              .length;
+          final todosCount = col('todos')
+              .where((t) => (t['invoiceNo'] as String?) == number)
+              .length;
+          var stockBack = 0;
+          for (final l in (inv['lines'] as List?) ?? []) {
+            final lm = Map<String, dynamic>.from(l as Map);
+            if (lm['kind'] == 'product') {
+              stockBack += (lm['qty'] as num?)?.toInt() ?? 0;
+            }
+          }
+          final parts = <String>[];
+          final m = moneyParts(rows);
+          if (m.isNotEmpty) parts.add(m);
+          parts.add(
+            'Removes $salesCount sale(s), $printsCount print job(s), '
+            '$ordersCount order(s) and $todosCount to-do(s).',
+          );
+          if (stockBack > 0) parts.add('Stock +$stockBack back.');
+          return '${parts.join(' ')}${closedWarning((inv['date'] as String?) ?? '')}$undo';
+        }
+      case 'sales':
+        {
+          final sale = _byId('sales', id);
+          if (sale == null) return 'Sale not found.$undo';
+          final hasInvoice =
+              ((sale['invoice'] as String?) ?? '').isNotEmpty ||
+              ((sale['invoiceNo'] as String?) ?? '').isNotEmpty;
+          if (hasInvoice) {
+            return 'Only the history row goes — the money stays on invoice '
+                '${(sale['invoice'] as String?) ?? (sale['invoiceNo'] as String?) ?? ''}.'
+                '$undo';
+          }
+          final rows = moneyTxns.where(
+            (t) =>
+                (t['recordId'] as String?) == id ||
+                (t['ref'] as String?) == id ||
+                (t['ref'] as String?) ==
+                    'PRT-${(sale['printJobId'] as String?) ?? ''}' ||
+                (t['ref'] as String?) ==
+                    'SELL-${(sale['loadTxnId'] as String?) ?? ''}',
+          );
+          final parts = <String>[];
+          final m = moneyParts(rows);
+          if (m.isNotEmpty) parts.add(m);
+          if ((sale['type'] as String?) == 'product' &&
+              sale['productId'] != null) {
+            parts.add('Stock +${(sale['qty'] as num?)?.toInt() ?? 1} back.');
+          }
+          if (((sale['orderId'] as String?) ?? '').isNotEmpty) {
+            parts.add('The order stays Completed.');
+          }
+          if (parts.isEmpty) return 'Deletes this sale record.$undo';
+          return '${parts.join(' ')}${closedWarning((sale['date'] as String?) ?? '')}$undo';
+        }
+      case 'loadTxns':
+      case 'etxns':
+      case 'expenses':
+      case 'printing':
+      case 'orders':
+        {
+          final rec = _byId(coll, id);
+          if (rec == null) return 'Record not found.$undo';
+          final date = (rec['date'] as String?) ?? '';
+          Iterable<Map<String, dynamic>> rows;
+          if (coll == 'loadTxns') {
+            rows = moneyTxns.where(
+              (t) =>
+                  (t['recordId'] as String?) == id ||
+                  (t['ref'] as String?) == 'PKG-$id' ||
+                  (t['ref'] as String?) == 'SELL-$id' ||
+                  (t['ref'] as String?) == 'LD-$id',
+            );
+          } else if (coll == 'etxns') {
+            rows = moneyTxns.where(
+              (t) =>
+                  (t['recordId'] as String?) == id ||
+                  (t['ref'] as String?) == 'ET-$id',
+            );
+          } else if (coll == 'expenses') {
+            rows = moneyTxns.where(
+              (t) =>
+                  (t['recordId'] as String?) == id ||
+                  (t['ref'] as String?) == 'EXP-$id',
+            );
+          } else if (coll == 'printing') {
+            rows = moneyTxns.where(
+              (t) =>
+                  (t['recordId'] as String?) == id ||
+                  (t['ref'] as String?) == 'PRT-$id',
+            );
+          } else {
+            rows = moneyTxns.where(
+              (t) =>
+                  (t['recordId'] as String?) == id ||
+                  (t['ref'] as String?) == 'SL-$id',
+            );
+            // Completion sale of this order, if any.
+            final sale = col('sales')
+                .where((s) => s['orderId'] == id)
+                .firstOrNull;
+            if (sale != null) {
+              rows = [
+                ...rows,
+                ...moneyTxns.where(
+                  (t) => (t['recordId'] as String?) == sale['id'],
+                ),
+              ];
+            }
+          }
+          final m = moneyParts(rows);
+          final extra =
+              coll == 'printing' &&
+                  (rec['invoiceNo'] as String? ?? '').isEmpty &&
+                  (rec['payment'] as String?) != 'Cash'
+              ? ' Balance Due − Rs ${fmtRs(_num(rec, 'amount'))}.'
+              : '';
+          if (m.isEmpty && extra.isEmpty) {
+            return 'Deletes this record.$undo';
+          }
+          return '$m$extra${closedWarning(date)}$undo';
+        }
+      case 'customers':
+        {
+          final row = _byId('customers', id);
+          if (row == null) return 'Customer not found.$undo';
+          final name = (row['name'] as String?) ?? '';
+          final phone = (row['phone'] as String?) ?? '';
+          final invCount = col('invoices').where((i) {
+            return (i['customer'] as String?) == name ||
+                (i['phone'] as String?) == phone;
+          }).length;
+          final saleCount = col('sales')
+              .where(
+                (s) =>
+                    (s['customer'] as String?) == name ||
+                    (s['phone'] as String?) == phone,
+              )
+              .length;
+          return 'Deletes this customer — used in $invCount invoice(s) and '
+              '$saleCount sale(s) — those stay.$undo';
+        }
+      case 'stock':
+        {
+          final row = _byId('stock', id);
+          if (row == null) return 'Stock item not found.$undo';
+          final invCount = col('invoices').where((i) {
+            final lines = (i['lines'] as List?) ?? [];
+            return lines.any(
+              (l) =>
+                  (Map<String, dynamic>.from(l as Map)['productId']
+                      as String?) ==
+                  id,
+            );
+          }).length;
+          final saleCount = col('sales')
+              .where((s) => s['productId'] == id)
+              .length;
+          return 'Deletes this stock item — used in $invCount invoice(s) and '
+              '$saleCount sale(s) — those stay.$undo';
+        }
+      case 'services':
+        {
+          final svc = services
+              .where((s) => (s['id'] as String?) == id)
+              .firstOrNull;
+          if (svc == null) return 'Service not found.$undo';
+          final name = (svc['name'] as String?) ?? '';
+          final invCount = col('invoices').where((i) {
+            final lines = (i['lines'] as List?) ?? [];
+            return lines.any(
+              (l) =>
+                  (Map<String, dynamic>.from(l as Map)['name'] as String?) ==
+                  name,
+            );
+          }).length;
+          final saleCount = col('sales')
+              .where((s) => (s['desc'] as String?) == name)
+              .length;
+          return 'Deletes this service — used in $invCount invoice(s) and '
+              '$saleCount sale(s) — those stay.$undo';
+        }
+      case 'cashDays':
+        {
+          final row = _byId('cashDays', id);
+          if (row == null) return 'Closing record not found.$undo';
+          return 'Deletes the saved closing for ${(row['date'] as String?) ?? id}. '
+              'That day is already Closed — its saved closing will no longer match.$undo';
+        }
+      default:
+        return 'Deletes this record.$undo';
+    }
+  }
+
+  // ---------- Self-heal ----------
+
+  Map<String, dynamic>? _findPkgForTxn(Map<String, dynamic> t) {
+    final recordId = (t['recordId'] as String?) ?? '';
+    if (recordId.isNotEmpty) {
+      final r = _byId('loadTxns', recordId);
+      if (r != null && r['kind'] == 'buy') return r;
+    }
+    final ref = (t['ref'] as String?) ?? '';
+    if (ref.startsWith('PKG-')) {
+      final r = _byId('loadTxns', ref.substring(4));
+      if (r != null && r['kind'] == 'buy') return r;
+    }
+    final c = col('loadTxns')
+        .where(
+          (p) =>
+              p['kind'] == 'buy' &&
+              p['company'] == t['company'] &&
+              p['date'] == t['date'] &&
+              (_num(p, 'invested') - _num(t, 'amount')).abs() < 0.01,
+        )
+        .toList();
+    return c.length == 1 ? c.first : null;
+  }
+
+  Map<String, dynamic>? _findSellForTxn(Map<String, dynamic> t) {
+    final recordId = (t['recordId'] as String?) ?? '';
+    if (recordId.isNotEmpty) {
+      final r = _byId('loadTxns', recordId);
+      if (r != null && r['kind'] == 'sell') return r;
+    }
+    final ref = (t['ref'] as String?) ?? '';
+    if (ref.startsWith('SELL-')) {
+      final r = _byId('loadTxns', ref.substring(5));
+      if (r != null && r['kind'] == 'sell') return r;
+    }
+    if (ref.startsWith('LD-')) {
+      final r = _byId('loadTxns', ref.substring(3));
+      if (r != null && r['kind'] == 'sell') return r;
+    }
+    final c = col('loadTxns')
+        .where(
+          (p) =>
+              p['kind'] == 'sell' &&
+              p['date'] == t['date'] &&
+              (_num(p, 'given') - _num(t, 'amount')).abs() < 0.01,
+        )
+        .toList();
+    return c.length == 1 ? c.first : null;
+  }
+
+  Map<String, dynamic>? _findEtxnForTxn(Map<String, dynamic> t) {
+    final recordId = (t['recordId'] as String?) ?? '';
+    if (recordId.isNotEmpty) return _byId('etxns', recordId);
+    final ref = (t['ref'] as String?) ?? '';
+    if (ref.startsWith('ET-')) return _byId('etxns', ref.substring(3));
+    final c = col('etxns')
+        .where(
+          (e) =>
+              e['provider'] == t['account'] &&
+              e['date'] == t['date'] &&
+              (_num(e, 'amount') - _num(t, 'amount')).abs() < 0.01,
+        )
+        .toList();
+    return c.length == 1 ? c.first : null;
+  }
+
+  Map<String, dynamic>? _findExpForTxn(Map<String, dynamic> t) {
+    final recordId = (t['recordId'] as String?) ?? '';
+    if (recordId.isNotEmpty) return _byId('expenses', recordId);
+    final ref = (t['ref'] as String?) ?? '';
+    if (ref.startsWith('EXP-')) return _byId('expenses', ref.substring(4));
+    return null;
+  }
+
+  /// A printing ledger row (any kind, cat 'printing') is an orphan ONLY
+  /// when NO record backs it in ANY of these places, checked in order:
+  /// 1. an invoice with this invoiceNo; 2. a print job / sale by ref or
+  /// recordId (`PRT-` + job id, or the job/sale id itself); 3. a Quick Sale
+  /// QS- record by ref / recordId; 4. a printing sale on the same date
+  /// for the same amount; 5. a print job on the same date for the same
+  /// total; 6. an invoice line on the same date for the same total.
+  Map<String, dynamic>? _findPrintingLink(Map<String, dynamic> t) {
+    final amt = _num(t, 'amount') != 0
+        ? _num(t, 'amount')
+        : _num(t, 'profitDelta');
+    final invNo = (t['invoiceNo'] as String?) ?? '';
+    if (invNo.isNotEmpty) {
+      final v = _findInvoice(invNo);
+      if (v != null) return {'kind': 'invoice', 'rec': v};
+    }
+    final ref = (t['ref'] as String?) ?? '';
+    final recId = (t['recordId'] as String?) ?? '';
+    var prtId = '';
+    if (ref.startsWith('PRT-')) {
+      prtId = ref.substring(4);
+    } else if (recId.startsWith('PRT-')) {
+      prtId = recId.substring(4);
+    }
+    if (prtId.isNotEmpty) {
+      final j = _byId('printing', prtId);
+      if (j != null) return {'kind': 'job', 'rec': j};
+      final s = _byId('sales', 'PRT-$prtId');
+      if (s != null) return {'kind': 'sale', 'rec': s};
+    }
+    if (recId.isNotEmpty) {
+      final j = _byId('printing', recId);
+      if (j != null) return {'kind': 'job', 'rec': j};
+      final s = _byId('sales', recId);
+      if (s != null) return {'kind': 'sale', 'rec': s};
+      final v = _findInvoice(recId);
+      if (v != null) return {'kind': 'invoice', 'rec': v};
+    }
+    if (ref.isNotEmpty) {
+      final s = _byId('sales', ref);
+      if (s != null) return {'kind': 'sale', 'rec': s};
+      final v = _findInvoice(ref);
+      if (v != null) return {'kind': 'invoice', 'rec': v};
+    }
+    if (amt > 0) {
+      final date = (t['date'] as String?) ?? '';
+      final s = col('sales')
+          .where(
+            (x) =>
+                x['type'] == 'printing' &&
+                x['date'] == date &&
+                (_num(x, 'amount') - amt).abs() < 0.01,
+          )
+          .firstOrNull;
+      if (s != null) return {'kind': 'sale', 'rec': s};
+      final jobs = col('printing')
+          .where(
+            (j) => j['date'] == date && (_num(j, 'total') - amt).abs() < 0.01,
+          )
+          .toList();
+      if (jobs.isNotEmpty) return {'kind': 'job', 'rec': jobs.first};
+      for (final inv in col('invoices')) {
+        if (inv['date'] != date) continue;
+        final lines = (inv['lines'] as List?) ?? [];
+        for (final l in lines) {
+          final lm = Map<String, dynamic>.from(l as Map);
+          if ((_num(lm, 'total') - amt).abs() > 0.01) continue;
+          if (lm['kind'] == 'printing' ||
+              (lm['kind'] == 'service' &&
+                  _isPrintServiceName((lm['name'] as String?) ?? ''))) {
+            return {'kind': 'invoice', 'rec': inv};
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  /// Self-heal (run in init() and on dashboard render — the UI can call
+  /// this): prunes orphan ledger rows of EVERY kind (including
+  /// printing, via the six-source check), backfills missing rows for
+  /// records that have money effects but no ledger row, drops legacy
+  /// Settings-opening rows, then recomputes. Returns the counts.
+  Future<Map<String, int>> moneySelfHeal() async {
+    var pruned = 0;
+    var backfilled = 0;
+    var stamped = 0;
+    var droppedLegacy = 0;
+    final prunedIds = <String>[];
+
+    bool hasLedgerRef(String ref) =>
+        moneyTxns.any((t) => (t['ref'] as String?) == ref);
+    bool hasLedgerForRecord(String id) => moneyTxns.any(
+      (t) => (t['recordId'] as String?) == id || (t['ref'] as String?) == id,
+    );
+
+    // --- Prune ---
+    for (final t in List.of(moneyTxns)) {
+      final id = t['id'] as String;
+      final kind = (t['kind'] as String?) ?? '';
+      final cat = (t['cat'] as String?) ?? '';
+      final ref = (t['ref'] as String?) ?? '';
+      final recordId = (t['recordId'] as String?) ?? '';
+      // Legacy Settings-opening rows: the value is already in base.
+      if (kind == 'opening' &&
+          ((t['desc'] as String?) ?? '').contains('changed in Settings')) {
+        prunedIds.add(id);
+        droppedLegacy++;
+        continue;
+      }
+      if (kind == 'opening') continue; // other openings are real.
+      if (cat == 'printing') {
+        final link = _findPrintingLink(t);
+        if (link == null) {
+          prunedIds.add(id);
+          pruned++;
+          continue;
+        }
+        if (link['kind'] == 'job' && (ref.isEmpty || recordId.isEmpty)) {
+          if (ref.isEmpty) t['ref'] = 'PRT-${link['rec']['id']}';
+          if (recordId.isEmpty) t['recordId'] = link['rec']['id'];
+          stamped++;
+        } else if (link['kind'] == 'invoice' &&
+            ((t['invoiceNo'] as String?) ?? '').isEmpty) {
+          t['invoiceNo'] =
+              (link['rec']['number'] as String?) ?? link['rec']['id'];
+          stamped++;
+        }
+        continue;
+      }
+      var missing = false;
+      if (kind == 'load_buy') {
+        missing = _findPkgForTxn(t) == null;
+      } else if (kind == 'load_sell') {
+        if (ref.startsWith('RCH-')) {
+          missing = _byId('sales', ref) == null;
+        } else {
+          missing = _findSellForTxn(t) == null;
+        }
+      } else if (kind == 'online_send' ||
+          kind == 'online_withdraw' ||
+          kind == 'online_deposit') {
+        missing = _findEtxnForTxn(t) == null;
+      } else if (kind == 'expense') {
+        missing = _findExpForTxn(t) == null;
+      } else if (kind == 'cash_in') {
+        missing = ref.startsWith('CI-') ? _byId('sales', ref) == null : true;
+      } else if (kind == 'bonus') {
+        missing = true; // no bonus records exist in the app
+      } else if (kind == 'sale') {
+        final invNo = (t['invoiceNo'] as String?) ?? '';
+        if (invNo.isNotEmpty) missing = _findInvoice(invNo) == null;
+        // Unlinked sale rows are kept (cannot prove them orphan).
+      } else if (kind == 'service') {
+        if (recordId.isNotEmpty) {
+          missing = _byId('sales', recordId) == null;
+        } else if (ref.startsWith('SL-')) {
+          missing = _byId('orders', ref.substring(3)) == null;
+        }
+      }
+      // udhar_pay rows have no linked record collection: always kept.
+      if (missing) {
+        prunedIds.add(id);
+        pruned++;
+        continue;
+      }
+      // Stamp the exact link so the next delete is exact.
+      if (kind == 'load_buy' && (ref.isEmpty || recordId.isEmpty)) {
+        final rec = _findPkgForTxn(t);
+        if (rec != null) {
+          if (ref.isEmpty) t['ref'] = 'PKG-${rec['id']}';
+          if (recordId.isEmpty) t['recordId'] = rec['id'];
+          stamped++;
+        }
+      } else if (kind == 'load_sell' &&
+          !ref.startsWith('RCH-') &&
+          (ref.isEmpty || recordId.isEmpty)) {
+        final rec = _findSellForTxn(t);
+        if (rec != null) {
+          if (ref.isEmpty) t['ref'] = 'SELL-${rec['id']}';
+          if (recordId.isEmpty) t['recordId'] = rec['id'];
+          stamped++;
+        }
+      } else if ((kind == 'online_send' ||
+              kind == 'online_withdraw' ||
+              kind == 'online_deposit') &&
+          (ref.isEmpty || recordId.isEmpty)) {
+        final rec = _findEtxnForTxn(t);
+        if (rec != null) {
+          if (ref.isEmpty) t['ref'] = 'ET-${rec['id']}';
+          if (recordId.isEmpty) t['recordId'] = rec['id'];
+          stamped++;
+        }
+      } else if (kind == 'expense' && (ref.isEmpty || recordId.isEmpty)) {
+        final rec = _findExpForTxn(t);
+        if (rec != null) {
+          if (ref.isEmpty) t['ref'] = 'EXP-${rec['id']}';
+          if (recordId.isEmpty) t['recordId'] = rec['id'];
+          stamped++;
+        }
+      }
+    }
+    for (final id in prunedIds) {
+      await remove('moneyTxns', id);
+    }
+    if (prunedIds.isNotEmpty) _tombstone(prunedIds);
+
+    // --- Backfill: load buys ---
+    for (final pkg in col('loadTxns').where((p) => p['kind'] == 'buy')) {
+      final invested = _num(pkg, 'invested');
+      final worth = _num(pkg, 'worth');
+      if (invested <= 0 || worth <= 0) continue; // malformed: never backfill
+      final ref = 'PKG-${pkg['id']}';
+      if (hasLedgerRef(ref)) continue;
+      if (moneyTxns.any(
+        (t) =>
+            t['kind'] == 'load_buy' &&
+            t['company'] == pkg['company'] &&
+            t['date'] == pkg['date'] &&
+            (_num(t, 'amount') - invested).abs() < 0.01,
+      )) {
+        continue;
+      }
+      final eff = buyLoadMath(invested: invested, worth: worth);
+      await _postLedger(
+        kind: 'load_buy',
+        cat: 'load',
+        date: (pkg['date'] as String?) ?? Ui.todayKey(),
+        cashDelta: -invested,
+        loadDelta: {(pkg['company'] as String?) ?? '': worth},
+        profitDelta: eff.bonus,
+        amount: invested,
+        company: (pkg['company'] as String?) ?? '',
+        ref: ref,
+        recordId: pkg['id'] as String,
+        desc: '${pkg['company']} load bought (backfilled)',
+      );
+      backfilled++;
+    }
+    // --- Backfill: load sells ---
+    for (final rec in col('loadTxns').where((p) => p['kind'] == 'sell')) {
+      final ref = 'SELL-${rec['id']}';
+      if (hasLedgerRef(ref) || hasLedgerRef('LD-${rec['id']}')) continue;
+      if (moneyTxns.any(
+        (t) =>
+            t['kind'] == 'load_sell' &&
+            t['date'] == rec['date'] &&
+            (_num(t, 'amount') - _num(rec, 'given')).abs() < 0.01,
+      )) {
+        continue;
+      }
+      final split = _deltaMap(rec['deductedByCompany']);
+      final loadDelta = split.isNotEmpty
+          ? {for (final e in split.entries) e.key: -e.value}
+          : {
+              ((rec['company'] as String?) ?? '').split(', ').first: -_num(
+                rec,
+                'deducted',
+              ),
+            };
+      await _postLedger(
+        kind: 'load_sell',
+        cat: 'load',
+        date: (rec['date'] as String?) ?? Ui.todayKey(),
+        cashDelta: _num(rec, 'cashReceived'),
+        loadDelta: loadDelta,
+        profitDelta: _num(rec, 'commission'),
+        amount: _num(rec, 'given'),
+        company: (rec['company'] as String?) ?? '',
+        ref: ref,
+        recordId: rec['id'] as String,
+        desc: 'Load sold (backfilled)',
+      );
+      backfilled++;
+    }
+    // --- Backfill: online txns (fee reads 'comm' first, then 'commission') ---
+    for (final e in col('etxns')) {
+      final ref = 'ET-${e['id']}';
+      if (hasLedgerRef(ref)) continue;
+      if (moneyTxns.any(
+        (t) =>
+            ((t['kind'] as String?) ?? '').startsWith('online_') &&
+            t['account'] == e['provider'] &&
+            t['date'] == e['date'] &&
+            (_num(t, 'amount') - _num(e, 'amount')).abs() < 0.01,
+      )) {
+        continue;
+      }
+      final fee =
+          (e['comm'] as num?)?.toDouble() ??
+          (e['commission'] as num?)?.toDouble() ??
+          0;
+      final type = (e['type'] as String?) ?? 'send';
+      final fx = onlineTxnEffects(
+        kind: type,
+        amount: _num(e, 'amount'),
+        fee: fee,
+      );
+      await _postLedger(
+        kind: 'online_$type',
+        cat: 'online',
+        date: (e['date'] as String?) ?? Ui.todayKey(),
+        cashDelta: fx.cashDelta,
+        accountDelta: {(e['provider'] as String?) ?? '': fx.accountDelta},
+        profitDelta: fx.profitDelta,
+        amount: _num(e, 'amount'),
+        account: (e['provider'] as String?) ?? '',
+        pocket: (e['provider'] as String?) ?? '',
+        ref: ref,
+        recordId: e['id'] as String,
+        customer: (e['customer'] as String?) ?? '',
+        phone: (e['phone'] as String?) ?? '',
+        desc: '${e['provider']} $type (backfilled)',
+      );
+      backfilled++;
+    }
+    // --- Backfill: expenses ---
+    for (final e in col('expenses')) {
+      final ref = 'EXP-${e['id']}';
+      if (hasLedgerRef(ref)) continue;
+      final pocket =
+          (e['pocket'] as String?) ?? (e['payment'] as String?) ?? 'Cash';
+      final isCash = pocket == 'Cash';
+      await _postLedger(
+        kind: 'expense',
+        cat: 'expense',
+        date: (e['date'] as String?) ?? Ui.todayKey(),
+        cashDelta: isCash ? -_num(e, 'amount') : 0,
+        accountDelta: isCash ? const {} : {pocket: -_num(e, 'amount')},
+        amount: _num(e, 'amount'),
+        account: isCash ? '' : pocket,
+        pocket: pocket,
+        ref: ref,
+        recordId: e['id'] as String,
+        desc: (e['desc'] as String?) ?? '',
+      );
+      backfilled++;
+    }
+    // --- Backfill: invoice recharge sales (RCH-) ---
+    for (final x in col(
+      'sales',
+    ).where((s) => ((s['id'] as String?) ?? '').startsWith('RCH-'))) {
+      if (hasLedgerRef(x['id'] as String)) continue;
+      final amt = _num(x, 'amount');
+      final comm = _num(x, 'profit');
+      final network = (x['network'] as String?) ?? '';
+      if (amt <= 0 || network.isEmpty) continue;
+      final payment = (x['payment'] as String?) ?? 'Cash';
+      final isCash = payment == 'Cash';
+      await _postLedger(
+        kind: 'load_sell',
+        cat: 'load',
+        date: (x['date'] as String?) ?? Ui.todayKey(),
+        cashDelta: isCash ? amt : 0,
+        accountDelta: isCash || payment == 'Udhar' ? const {} : {payment: amt},
+        loadDelta: {network: -roundMoney(amt - comm)},
+        profitDelta: comm,
+        amount: amt,
+        company: network,
+        pocket: payment,
+        ref: x['id'] as String,
+        recordId: x['id'] as String,
+        invoiceNo: (x['invoiceNo'] as String?) ?? '',
+        customer: (x['customer'] as String?) ?? '',
+        phone: (x['phone'] as String?) ?? '',
+        desc: '$network recharge Rs ${amt.toStringAsFixed(0)} (backfilled)',
+      );
+      backfilled++;
+    }
+    // --- Backfill: invoice groups (product / service / printing) ---
+    for (final inv in col('invoices')) {
+      final number = (inv['number'] as String?) ?? (inv['id'] as String?) ?? '';
+      if (number.startsWith('QS-')) continue;
+      final lines = (inv['lines'] as List?) ?? [];
+      double groupTotal(String kind) => lines
+          .where((l) => Map<String, dynamic>.from(l as Map)['kind'] == kind)
+          .fold(
+            0.0,
+            (a, l) => a + _num(Map<String, dynamic>.from(l as Map), 'total'),
+          );
+      final prodTotal = groupTotal('product');
+      final prodProfit = col('sales')
+          .where(
+            (s) =>
+                (s['invoice'] as String?) == number && s['type'] == 'product',
+          )
+          .fold(0.0, (a, s) => a + _num(s, 'profit'));
+      final svcTotal = groupTotal('service');
+      final printTotal = groupTotal('printing');
+      final groups = <({String cat, double total, double profit})>[];
+      if (prodTotal > 0) {
+        groups.add((cat: 'sales', total: prodTotal, profit: prodProfit));
+      }
+      if (svcTotal > 0) {
+        groups.add((cat: 'services', total: svcTotal, profit: svcTotal));
+      }
+      if (printTotal > 0) {
+        groups.add((cat: 'printing', total: printTotal, profit: printTotal));
+      }
+      if (groups.isEmpty) continue;
+      final paid = _num(inv, 'paid');
+      final pocket = (inv['pocket'] as String?) ?? 'Cash';
+      final isCash = pocket == 'Cash';
+      final alloc = allocPaid(groups, paid);
+      for (final a in alloc) {
+        if (a.total <= 0) continue;
+        if (moneyTxns.any(
+          (t) =>
+              (t['invoiceNo'] as String?) == number &&
+              t['cat'] == a.cat &&
+              t['kind'] == 'sale',
+        )) {
+          continue;
+        }
+        await _postLedger(
+          kind: 'sale',
+          cat: a.cat,
+          date: (inv['date'] as String?) ?? Ui.todayKey(),
+          cashDelta: isCash ? a.paid : 0,
+          accountDelta: isCash || pocket == 'Udhar'
+              ? const {}
+              : {pocket: a.paid},
+          profitDelta: a.profit,
+          amount: a.total,
+          udhar: a.udhar,
+          account: isCash ? '' : pocket,
+          pocket: pocket,
+          ref: 'INV-$number',
+          invoiceNo: number,
+          customer: (inv['customer'] as String?) ?? '',
+          phone: (inv['phone'] as String?) ?? '',
+          desc: 'Invoice $number — ${a.cat} (backfilled)',
+        );
+        backfilled++;
+      }
+    }
+    // --- Backfill: standalone sales (no invoice, no load/etxn link) ---
+    for (final s in col('sales')) {
+      if (((s['invoice'] as String?) ?? '').isNotEmpty ||
+          ((s['invoiceNo'] as String?) ?? '').isNotEmpty) {
+        continue;
+      }
+      if (((s['loadTxnId'] as String?) ?? '').isNotEmpty ||
+          ((s['etxnId'] as String?) ?? '').isNotEmpty) {
+        continue;
+      }
+      if ((s['type'] as String?) == 'load') continue;
+      if (hasLedgerForRecord(s['id'] as String)) continue;
+      await _postLedgerForSale(s);
+      backfilled++;
+    }
+    // --- Backfill: print jobs with no ledger row ---
+    for (final j in col('printing')) {
+      if (((j['invoiceNo'] as String?) ?? '').isNotEmpty) continue;
+      if (hasLedgerRef('PRT-${j['id']}')) continue;
+      if (moneyTxns.any(
+        (t) =>
+            t['cat'] == 'printing' &&
+            t['date'] == j['date'] &&
+            (_num(t, 'amount') - _num(j, 'total')).abs() < 0.01,
+      )) {
+        continue;
+      }
+      final payment = (j['payment'] as String?) ?? 'Cash';
+      final isCash = payment == 'Cash';
+      await _postLedger(
+        kind: 'print',
+        cat: 'printing',
+        date: (j['date'] as String?) ?? Ui.todayKey(),
+        cashDelta: isCash ? _num(j, 'total') : 0,
+        profitDelta: _num(j, 'total'),
+        amount: _num(j, 'total'),
+        udhar: isCash ? 0 : _num(j, 'total'),
+        ref: 'PRT-${j['id']}',
+        recordId: j['id'] as String,
+        customer: (j['customer'] as String?) ?? '',
+        phone: (j['phone'] as String?) ?? '',
+        desc: '${j['desc'] ?? j['ptype'] ?? 'Print'} (backfilled)',
+      );
+      backfilled++;
+    }
+    _refreshDerived();
+    await _saveProfileDoc();
+    notifyListeners();
+    return {
+      'pruned': pruned,
+      'backfilled': backfilled,
+      'stamped': stamped,
+      'droppedLegacyOpening': droppedLegacy,
+    };
   }
 
   // ---------- backup / restore ----------
@@ -1347,7 +3673,6 @@ class ShopStore extends ChangeNotifier {
       'services': services,
       'etRates': etRates,
       'printRates': printRates,
-      'printRateCard': printRateCard.toMap(),
       'money': money,
       'thankYouTemplate': thankYouTemplate,
       for (final c in kCollections) c: col(c),
@@ -1359,6 +3684,11 @@ class ShopStore extends ChangeNotifier {
     final data = jsonDecode(jsonText) as Map<String, dynamic>;
     if (data['profile'] is Map) {
       profile = Map<String, dynamic>.from(data['profile'] as Map);
+      _deletedIds
+        ..clear()
+        ..addAll(
+          ((profile['deletedIds'] as List?) ?? []).map((e) => e.toString()),
+        );
     }
     if (data['services'] is List) {
       services = (data['services'] as List)
@@ -1371,11 +3701,6 @@ class ShopStore extends ChangeNotifier {
     if (data['printRates'] is Map) {
       printRates = Map<String, dynamic>.from(data['printRates'] as Map);
     }
-    if (data['printRateCard'] is Map) {
-      printRateCard = PrintRateCard.fromMap(
-        Map<String, dynamic>.from(data['printRateCard'] as Map),
-      );
-    }
     if (data['money'] is Map) {
       money = Map<String, dynamic>.from(data['money'] as Map);
     }
@@ -1385,7 +3710,9 @@ class ShopStore extends ChangeNotifier {
             .map((e) => Map<String, dynamic>.from(e as Map))
             .toList();
         // Replace local lists; push to Firestore when signed in + ready.
-        _cols[c] = rows;
+        _cols[c] = rows
+            .where((row) => !_deletedIds.contains(row['id'] as String?))
+            .toList();
         if (_online) {
           for (final row in rows) {
             final id = row['id'] as String? ?? newId(c);
@@ -1399,6 +3726,7 @@ class ShopStore extends ChangeNotifier {
       }
     }
     await _saveProfileDoc();
+    await moneySelfHeal();
     notifyListeners();
   }
 }

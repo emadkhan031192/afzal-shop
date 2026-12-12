@@ -6,6 +6,7 @@ import '../core/logic.dart';
 import '../core/theme.dart';
 import '../data/store.dart';
 import '../qr_printing.dart';
+import '../widgets/store_scope.dart';
 import 'qr_print.dart';
 import 'sell.dart';
 
@@ -359,6 +360,19 @@ class _StockScreenState extends State<StockScreen> {
                                 labelStyle: TextStyle(color: Colors.white),
                               ),
                             if (dead) const Chip(label: Text('DEAD')),
+                            IconButton(
+                              icon: const Icon(
+                                Icons.delete_outline,
+                                color: Colors.red,
+                              ),
+                              tooltip: 'Delete',
+                              onPressed: () => confirmDeleteRecord(
+                                context,
+                                store,
+                                'stock',
+                                p['id'] as String,
+                              ),
+                            ),
                           ],
                         ),
                         onTap: () => _editProduct(p),

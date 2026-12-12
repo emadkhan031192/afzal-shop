@@ -91,4 +91,19 @@ void main() {
     expect(store.syncStatus.toString(), contains('offline'));
     expect(await store.retrySync(), isFalse);
   });
+
+  test('export/restore round-trip keeps ledger balances', () async {
+    final store = await demoStore();
+    await store.setCashOpening(9800);
+    await store.setLoadOpening('Jazz', 2000);
+    await store.buyLoad(company: 'Jazz', invested: 5000, worth: 5120);
+    final json = store.exportJson();
+
+    final restored = await demoStore();
+    await restored.restoreJson(json);
+    expect(restored.cashBalance, 4800);
+    expect(restored.loadBalance('Jazz'), 7120);
+    expect(restored.totalMoneyNow(), 11920);
+    expect(restored.todayEarned(), 120);
+  });
 }

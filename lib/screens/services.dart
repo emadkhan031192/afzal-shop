@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../core/logic.dart';
 import '../core/theme.dart';
 import '../data/store.dart';
+import '../widgets/store_scope.dart';
 import '../widgets/thank_you.dart';
 
 /// Services tab: the services list plus the TO-DO LIST.
@@ -211,9 +212,24 @@ class _ServicesScreenState extends State<ServicesScreen> {
               leading: const Icon(Icons.design_services),
               title: Text(s['name'] as String),
               subtitle: Text(s['cat'] as String? ?? ''),
-              trailing: Text(
-                rs((s['price'] as num?)?.toDouble() ?? 0),
-                style: const TextStyle(fontWeight: FontWeight.bold),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    rs((s['price'] as num?)?.toDouble() ?? 0),
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.delete_outline, color: Colors.red),
+                    tooltip: 'Delete',
+                    onPressed: () => confirmDeleteRecord(
+                      context,
+                      store,
+                      'services',
+                      s['id'] as String,
+                    ),
+                  ),
+                ],
               ),
               onTap: () => _editService(s),
             ),
@@ -323,14 +339,29 @@ class _ServicesScreenState extends State<ServicesScreen> {
                 subtitle: Text(
                   '${t['customer'] ?? ''} · ${rs((t['price'] as num?)?.toDouble() ?? 0)} · ${t['date'] ?? ''}',
                 ),
-                secondary: Chip(
-                  label: Text(pr),
-                  backgroundColor: pr == 'High'
-                      ? ShopTheme.orange
-                      : pr == 'Low'
-                      ? ShopTheme.green
-                      : Colors.amber,
-                  labelStyle: const TextStyle(color: Colors.white),
+                secondary: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Chip(
+                      label: Text(pr),
+                      backgroundColor: pr == 'High'
+                          ? ShopTheme.orange
+                          : pr == 'Low'
+                          ? ShopTheme.green
+                          : Colors.amber,
+                      labelStyle: const TextStyle(color: Colors.white),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.delete_outline, color: Colors.red),
+                      tooltip: 'Delete',
+                      onPressed: () => confirmDeleteRecord(
+                        context,
+                        store,
+                        'todos',
+                        t['id'] as String,
+                      ),
+                    ),
+                  ],
                 ),
                 onChanged: (v) => _toggleTodo(t, v ?? false),
               );

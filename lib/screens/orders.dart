@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../core/logic.dart';
 import '../core/theme.dart';
 import '../data/store.dart';
+import '../widgets/store_scope.dart';
 import '../widgets/thank_you.dart';
 
 /// Orders: Pending / In Progress / Completed filter, status change, and
@@ -201,7 +202,25 @@ class _OrdersScreenState extends State<OrdersScreen> {
                           '${(o['jobName'] as String?)?.isNotEmpty == true ? ' · Job: ${o['jobName']}' : ''}'
                           '${(o['lastDate'] as String?)?.isNotEmpty == true ? ' · Last date ${o['lastDate']}' : ''}',
                         ),
-                        trailing: Text(status),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(status),
+                            IconButton(
+                              icon: const Icon(
+                                Icons.delete_outline,
+                                color: Colors.red,
+                              ),
+                              tooltip: 'Delete',
+                              onPressed: () => confirmDeleteRecord(
+                                context,
+                                store,
+                                'orders',
+                                o['id'] as String,
+                              ),
+                            ),
+                          ],
+                        ),
                         onTap: () => _openOrder(o),
                       );
                     },

@@ -8,7 +8,6 @@ import 'package:flutter/material.dart';
 import 'core/crash_log.dart';
 import 'core/firebase_ready.dart';
 import 'core/logic.dart';
-import 'core/money.dart';
 import 'core/theme.dart';
 import 'data/store.dart';
 import 'screens/money.dart';
@@ -99,10 +98,16 @@ class MyApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Afzal E Services Shop',
-      theme: ShopTheme.theme,
-      home: const AuthGate(),
+    // The font is picked in Settings → Font and lives in the store;
+    // the shell syncs it into ShopTheme.fontFamilyNotifier, and this
+    // rebuilds the whole app with the chosen family immediately.
+    return ValueListenableBuilder<String>(
+      valueListenable: ShopTheme.fontFamilyNotifier,
+      builder: (_, fontFamily, _) => MaterialApp(
+        title: 'Afzal E Services Shop',
+        theme: ShopTheme.themeFor(fontFamily),
+        home: const AuthGate(),
+      ),
     );
   }
 }
@@ -462,6 +467,27 @@ class _ShopShellState extends State<ShopShell> {
   );
   bool _syncRetrying = false;
 
+  /// The shop's own phone number + the Sign Out button can be hidden
+  /// from the account area (Settings → profile phone field too). The
+  /// flag lives in the shop profile ('hideContact') so it persists;
+  /// menu and navigation stay visible always.
+  bool get _hideContact => _store.profile['hideContact'] == true;
+
+  Future<void> _toggleHideContact() async {
+    _store.profile = {..._store.profile, 'hideContact': !_hideContact};
+    await _store.saveProfile();
+  }
+
+  /// Keep the app-wide font in step with the store (Settings → Font
+  /// writes the store; this pushes it into the notifier MyApp listens
+  /// to, so the family changes immediately, everywhere).
+  void _syncFont() {
+    final font = _store.fontFamily;
+    if (ShopTheme.fontFamilyNotifier.value != font) {
+      ShopTheme.fontFamilyNotifier.value = font;
+    }
+  }
+
   /// Honest sync-status pill: Synced (green) only after a real Firestore
   /// read/write, Offline (orange) in demo / Firebase-not-ready mode,
   /// Failed (red) after a sync error. Tap retries a real Firestore read.
@@ -518,6 +544,14 @@ class _ShopShellState extends State<ShopShell> {
   void initState() {
     super.initState();
     _store.init();
+    _store.addListener(_syncFont);
+    _syncFont();
+  }
+
+  @override
+  void dispose() {
+    _store.removeListener(_syncFont);
+    super.dispose();
   }
 
   @override
@@ -580,12 +614,21 @@ class _ShopShellState extends State<ShopShell> {
             actions: [
               _syncPill(),
               IconButton(
+                icon: Icon(
+                  _hideContact ? Icons.visibility_off : Icons.visibility,
+                ),
+                tooltip: _hideContact ? 'Show number' : 'Hide number',
+                onPressed: _toggleHideContact,
+              ),
+              IconButton(
                 icon: const Icon(Icons.more_horiz),
                 tooltip: 'More — Customers, Cash, Reports, Settings',
                 onPressed: () =>
                     pushStorePage(context, _store, MoreHubPage(store: _store)),
               ),
-              if (!widget.demo)
+              // Sign Out hides together with the phone number when the
+              // user taps the eye toggle — menu and navigation stay.
+              if (!widget.demo && !_hideContact)
                 IconButton(
                   icon: const Icon(Icons.logout),
                   tooltip: 'Sign out',
@@ -647,30 +690,57 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  // Phase 4.1 — date filter for the money boxes + revenue card.
+  // Phase 4.1 + v16 port — date filter for the money boxes, the
+  // category rows, the chart and the recent invoices. Cash / Load /
+  // Online balances stay LIVE; only the dated figures follow this date.
   DateTime _date = DateTime.now();
+
+  /// This month's UNPAID monthly shop expenses (the amount the
+  /// "With expenses" view subtracts). The store returns the total
+  /// unpaid amount for the month as a double.
+  double _unpaidThisMonth(ShopStore store) =>
+      store.unpaidMonthlyShopExpenses(Ui.monthKey());
 
   @override
   Widget build(BuildContext context) {
     final store = widget.store;
     final dateKey = Ui.dateKeyOf(_date);
-    final revenueLabel = Ui.isTodayKey(dateKey)
-        ? 'Today Revenue'
-        : 'Revenue — ${Ui.displayDate(dateKey)}';
-    final month = store.salesInMonth(Ui.monthKey());
-    final online = month.where(
-      (s) => s['type'] == 'online' || s['type'] == 'recharge',
+    final viewExpenses = store.dashboardView == 'expenses';
+    // v16 maths: Primary Total = Cash + Load + Online (live).
+    // Secondary Total = Primary − unpaid monthly shop expenses.
+    // Primary Profit = Earned (before shop expense).
+    // Profit after expenses = Earned − Spent.
+    final primary = store.totalMoneyNow();
+    final secondary = store.secondaryTotal();
+    final unpaid = _unpaidThisMonth(store);
+    final earned = store.earnedOn(dateKey);
+    final spent = store.expensesOn(dateKey);
+    final primaryProfit = earned;
+    final profitAfter = store.profitOn(dateKey);
+    final featuredProfit = viewExpenses ? profitAfter : primaryProfit;
+    final (paid: paidCount, total: expenseCount) = store.monthlyPaidCount(
+      Ui.monthKey(),
     );
-    final onlineTurnover = online.fold(
-      0.0,
-      (a, e) => a + ((e['amount'] as num?)?.toDouble() ?? 0),
-    );
-    final onlineProfit = online.fold(
-      0.0,
-      (a, e) => a + ((e['profit'] as num?)?.toDouble() ?? 0),
-    );
-    final days = store.last7DaysRevenue();
-    final maxDay = days.fold<double>(1, (m, e) => e.amount > m ? e.amount : m);
+    final cats = store.categoryReport(from: dateKey, to: dateKey);
+    final catEarned = {
+      for (final e in cats.entries) e.key: e.value['earned'] ?? 0,
+    };
+    final bestCat = catEarned.entries
+        .where((e) => e.value > 0)
+        .fold<MapEntry<String, double>?>(null, (best, e) {
+          if (best == null || e.value > best.value) return e;
+          return best;
+        })
+        ?.key;
+    final udharDue = store
+        .col('customers')
+        .fold(0.0, (a, c) => a + ((c['balance'] as num?)?.toDouble() ?? 0));
+    final pending = store.pendingOrders();
+    final low = store.lowStock();
+    final recentInvoices =
+        List<Map<String, dynamic>>.from(store.col('invoices'))..sort(
+          (a, b) => ((b['ts'] as num?) ?? 0).compareTo((a['ts'] as num?) ?? 0),
+        );
     final shortcuts = [
       ('New Sale (Invoice)', Icons.receipt_long, (s) => InvoicePage(store: s)),
       ('Invoices', Icons.receipt, (s) => InvoicesPage(store: s)),
@@ -695,91 +765,239 @@ class _HomeScreenState extends State<HomeScreen> {
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
-          child: DateFilterBar(
-            dateKey: dateKey,
-            onPick: (d) => setState(() => _date = d),
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.all(12),
-          child: GridView.count(
-            crossAxisCount: 2,
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            childAspectRatio: 1.6,
+          child: Column(
             children: [
-              _statCard(revenueLabel, rs(store.revenueOn(dateKey))),
-              _statCard('Month Profit', rs(store.monthProfit())),
-              _statCard('Pending Orders', store.pendingOrders().toString()),
-              _statCard('Low Stock', store.lowStock().length.toString()),
+              DateFilterBar(
+                dateKey: dateKey,
+                onPick: (d) => setState(() => _date = d),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  ChoiceChip(
+                    label: const Text('Current'),
+                    selected: !viewExpenses,
+                    onSelected: (_) async {
+                      await store.setDashboardView('current');
+                      setState(() {});
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  ChoiceChip(
+                    label: const Text('With expenses'),
+                    selected: viewExpenses,
+                    onSelected: (_) async {
+                      await store.setDashboardView('expenses');
+                      setState(() {});
+                    },
+                  ),
+                ],
+              ),
             ],
           ),
         ),
-        // Phase 4 — Money boxes. Tap a box for the breakdown.
-        _MoneyBoxes(store: store, dateKey: dateKey),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Online / Recharge — this month',
-                  style: TextStyle(fontWeight: FontWeight.bold),
+        // Four big actions on top.
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: _dashButton(
+                  '+ New Sale',
+                  ShopTheme.green,
+                  Colors.white,
+                  () =>
+                      pushStorePage(context, store, InvoicePage(store: store)),
                 ),
-                const SizedBox(height: 4),
-                Text('Turnover (full sent amount): ${rs(onlineTurnover)}'),
-                Text(
-                  'Profit (commission only): ${rs(onlineProfit)}',
-                  style: const TextStyle(color: ShopTheme.green),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _dashButton(
+                  'Print',
+                  ShopTheme.navy,
+                  Colors.white,
+                  () =>
+                      pushStorePage(context, store, PrintingPage(store: store)),
                 ),
-                const Text(
-                  'Turnover and profit are shown separately — only the '
-                  'commission is profit.',
-                  style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _dashButton(
+                  'Load',
+                  ShopTheme.orange,
+                  Colors.white,
+                  () => pushStorePage(context, store, LoadPage(store: store)),
                 ),
-              ],
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: () => pushStorePage(
+                    context,
+                    store,
+                    OnlineAccountsPage(store: store),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    backgroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                  ),
+                  child: const Text('Send'),
+                ),
+              ),
+            ],
+          ),
+        ),
+        // Total Money hero — tap for the breakdown.
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: InkWell(
+            onTap: () => _totalBreakdown(context, store),
+            borderRadius: BorderRadius.circular(12),
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                gradient: const LinearGradient(
+                  colors: [ShopTheme.navy, Color(0xFF3A3757)],
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                ),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    viewExpenses ? 'TOTAL AFTER EXPENSES' : 'PRIMARY TOTAL',
+                    style: const TextStyle(
+                      color: Colors.white70,
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    rs(viewExpenses ? secondary : primary),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 32,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  Text(
+                    viewExpenses
+                        ? 'Rs ${primary.toStringAsFixed(0)} − '
+                              'Rs ${unpaid.toStringAsFixed(0)} expenses = '
+                              'Rs ${secondary.toStringAsFixed(0)}'
+                        : 'Cash + Load + Online',
+                    style: const TextStyle(color: Colors.white70),
+                  ),
+                  if (viewExpenses)
+                    const Text(
+                      'Primary Total: Cash + Load + Online',
+                      style: TextStyle(color: Colors.white54, fontSize: 12),
+                    ),
+                  const SizedBox(height: 4),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Tap for breakdown',
+                        style: TextStyle(color: Colors.white54, fontSize: 12),
+                      ),
+                      Text(
+                        viewExpenses
+                            ? 'Profit after expenses: ${rs(featuredProfit)}'
+                            : 'Primary Profit: ${rs(featuredProfit)}',
+                        style: const TextStyle(
+                          color: ShopTheme.green,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
           ),
         ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: () => showAddCashDialog(context, store),
+              icon: const Icon(Icons.add, size: 18),
+              label: const Text('Add Cash'),
+            ),
+          ),
+        ),
+        // Pockets — one row each, tappable.
+        _pocketRow(
+          context,
+          store,
+          'Cash in Shop',
+          store.cashBalance,
+          () => pushStorePage(context, store, CashPage(store: store)),
+        ),
+        _pocketRow(
+          context,
+          store,
+          'Load Balance',
+          store.loadTotal(),
+          () => pushStorePage(context, store, LoadPage(store: store)),
+        ),
+        _pocketRow(
+          context,
+          store,
+          'Online Accounts',
+          store.onlineTotal(),
+          () => pushStorePage(context, store, OnlineAccountsPage(store: store)),
+        ),
+        // Today: Earned / Spent / both profit lines.
         Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'Last 7 days revenue',
-                  style: TextStyle(fontWeight: FontWeight.bold),
+                Text(
+                  Ui.isTodayKey(dateKey) ? 'Today' : Ui.displayDate(dateKey),
+                  style: const TextStyle(fontWeight: FontWeight.bold),
                 ),
-                const SizedBox(height: 8),
-                ...days.map(
-                  (d) => Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 3),
+                const SizedBox(height: 4),
+                _moneyLine('Earned', earned),
+                _moneyLine('Spent', spent),
+                _moneyLine(
+                  'Primary Profit (before shop expense)',
+                  primaryProfit,
+                  bold: !viewExpenses,
+                ),
+                _moneyLine(
+                  'Profit after expenses',
+                  profitAfter,
+                  bold: viewExpenses,
+                ),
+                const Divider(),
+                InkWell(
+                  onTap: () => pushStorePage(
+                    context,
+                    store,
+                    MonthlyShopExpensesPage(store: store),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
                     child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        SizedBox(width: 44, child: Text(d.label)),
-                        Expanded(
-                          child: Container(
-                            height: 14,
-                            decoration: BoxDecoration(
-                              color: Colors.grey.shade200,
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: FractionallySizedBox(
-                              alignment: Alignment.centerLeft,
-                              widthFactor: (d.amount / maxDay).clamp(0, 1),
-                              child: Container(
-                                decoration: BoxDecoration(
-                                  color: ShopTheme.green,
-                                  borderRadius: BorderRadius.circular(4),
-                                ),
-                              ),
-                            ),
-                          ),
+                        const Text('Shop expenses this month'),
+                        Text(
+                          expenseCount == 0
+                              ? 'None added'
+                              : '$paidCount of $expenseCount paid',
+                          style: const TextStyle(fontWeight: FontWeight.bold),
                         ),
-                        const SizedBox(width: 8),
-                        Text(rs(d.amount)),
                       ],
                     ),
                   ),
@@ -788,6 +1006,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           ),
         ),
+        // By category — one line each, best gets the tag.
         Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
@@ -795,25 +1014,176 @@ class _HomeScreenState extends State<HomeScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text(
-                  'Top services this month',
+                  'By category',
                   style: TextStyle(fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 4),
-                if (store.topServices().isEmpty)
-                  const Text(
-                    'No service sales yet this month.',
-                    style: TextStyle(color: ShopTheme.muted),
-                  )
-                else
-                  ...store.topServices().map(
-                    (s) => Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 2),
+                ...[
+                  ('Sales', 'Sales', (s) => InvoicesPage(store: s)),
+                  ('Printing', 'Printing', (s) => PrintingPage(store: s)),
+                  (
+                    'Services',
+                    'Services',
+                    (s) => _TabPageWrap(
+                      title: 'Services',
+                      store: s,
+                      child: ServicesScreen(store: s),
+                    ),
+                  ),
+                  ('Load', 'Load', (s) => LoadPage(store: s)),
+                  ('Online', 'Online', (s) => OnlinePage(store: s)),
+                ].map(
+                  (c) => InkWell(
+                    onTap: () => pushStorePage(context, store, c.$3(store)),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
                       child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [Text(s.name), Text(rs(s.amount))],
+                        children: [
+                          Expanded(
+                            child: Row(
+                              children: [
+                                Text(c.$1),
+                                if (bestCat == c.$2) ...[
+                                  const SizedBox(width: 6),
+                                  const Chip(
+                                    label: Text(
+                                      'Best today',
+                                      style: TextStyle(fontSize: 10),
+                                    ),
+                                    padding: EdgeInsets.zero,
+                                    visualDensity: VisualDensity.compact,
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                          Text(
+                            rs(catEarned[c.$2] ?? 0),
+                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                        ],
                       ),
                     ),
                   ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        // Needs attention.
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Needs attention',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 4),
+                if (pending == 0 && udharDue <= 0 && low.isEmpty)
+                  const Text(
+                    'All clear ✓ — nothing pending, no Udhar due, stock OK.',
+                  )
+                else ...[
+                  if (pending > 0)
+                    _attentionRow(
+                      context,
+                      store,
+                      'Pending orders: $pending',
+                      _TabPageWrap(
+                        title: 'Orders',
+                        store: store,
+                        child: OrdersScreen(store: store),
+                      ),
+                    ),
+                  if (udharDue > 0)
+                    _attentionRow(
+                      context,
+                      store,
+                      'Udhar due: ${rs(udharDue)}',
+                      CustomersPage(store: store),
+                    ),
+                  if (low.isNotEmpty)
+                    _attentionRow(
+                      context,
+                      store,
+                      'Low stock (${low.length}): ${low.map((p) => p['name']).join(', ')}',
+                      _TabPageWrap(
+                        title: 'Stock',
+                        store: store,
+                        child: StockScreen(store: store),
+                      ),
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        // Recent — last 5 invoices.
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Recent invoices',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 4),
+                if (recentInvoices.isEmpty)
+                  const Text(
+                    'No invoices yet.',
+                    style: TextStyle(color: ShopTheme.muted),
+                  )
+                else
+                  ...recentInvoices
+                      .take(5)
+                      .map(
+                        (inv) => ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          title: Text(inv['number'] as String? ?? ''),
+                          subtitle: Text(
+                            '${inv['customer'] ?? 'Walk-in'} · ${inv['date'] ?? ''}',
+                          ),
+                          trailing: Text(
+                            rs((inv['total'] as num?)?.toDouble() ?? 0),
+                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                          onTap: () => pushStorePage(
+                            context,
+                            store,
+                            InvoicesPage(store: store),
+                          ),
+                        ),
+                      ),
+              ],
+            ),
+          ),
+        ),
+        // Revenue Overview — last 7 days (bars drawn with rows, no
+        // chart package). The Profit series follows the view toggle:
+        // Current = Primary Profit (Earned), With expenses = Profit
+        // after expenses (Earned − Spent).
+        _RevenueChartCard(store: store, viewExpenses: viewExpenses),
+        // By Source — today, proportional bars.
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  Ui.isTodayKey(dateKey)
+                      ? 'By Source — today'
+                      : 'By Source — ${Ui.displayDate(dateKey)}',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 8),
+                ..._bySourceRows(catEarned),
               ],
             ),
           ),
@@ -840,174 +1210,285 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _statCard(String label, String value) => Card(
-    child: Padding(
-      padding: const EdgeInsets.all(12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Text(label, style: const TextStyle(color: ShopTheme.muted)),
-          const SizedBox(height: 4),
-          Text(
-            value,
-            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-          ),
-        ],
+  Widget _dashButton(
+    String label,
+    Color color,
+    Color textColor,
+    VoidCallback onTap,
+  ) => FilledButton(
+    onPressed: onTap,
+    style: FilledButton.styleFrom(
+      backgroundColor: color,
+      foregroundColor: textColor,
+      padding: const EdgeInsets.symmetric(vertical: 14),
+    ),
+    child: Text(label),
+  );
+
+  Widget _pocketRow(
+    BuildContext context,
+    ShopStore store,
+    String label,
+    double value,
+    VoidCallback onTap,
+  ) => Card(
+    child: ListTile(
+      title: Text(label),
+      trailing: Text(
+        rs(value),
+        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
       ),
+      onTap: onTap,
     ),
   );
-}
 
-/// Phase 4 — Dashboard money boxes: Cash in Shop + Load Balance (total) +
-/// Online Accounts total = Total Money, plus Today's Profit (earned −
-/// expenses). Tap a box for the breakdown (per online account, per load
-/// company). Opening balances default to 0 and are set in Settings.
-class _MoneyBoxes extends StatelessWidget {
-  const _MoneyBoxes({required this.store, required this.dateKey});
-  final ShopStore store;
-
-  /// Selected date ('yyyy-MM-dd'). Cash / Load / Online are LIVE
-  /// balances; only the Profit card follows this date (Phase 4.1).
-  final String dateKey;
-
-  Future<void> _breakdown(BuildContext context, String title, String body) =>
-      showDialog<void>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(title),
-          content: Text(body),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Close'),
-            ),
-          ],
+  Widget _moneyLine(String label, double value, {bool bold = false}) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 3),
+    child: Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Text(
+          label,
+          style: bold ? const TextStyle(fontWeight: FontWeight.bold) : null,
         ),
-      );
+        Text(
+          rs(value),
+          style: TextStyle(
+            fontWeight: bold ? FontWeight.bold : FontWeight.normal,
+            color: label.contains('Profit') && value < 0 ? Colors.red : null,
+          ),
+        ),
+      ],
+    ),
+  );
 
-  Widget _box(String label, String value, VoidCallback onTap) => Expanded(
-    child: InkWell(
-      onTap: onTap,
-      child: Card(
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _attentionRow(
+    BuildContext context,
+    ShopStore store,
+    String text,
+    Widget page,
+  ) => ListTile(
+    contentPadding: EdgeInsets.zero,
+    dense: true,
+    leading: const Icon(Icons.warning_amber, color: ShopTheme.orange),
+    title: Text(text),
+    trailing: const Icon(Icons.chevron_right),
+    onTap: () => pushStorePage(context, store, page),
+  );
+
+  List<Widget> _bySourceRows(Map<String, double> catEarned) {
+    final max = catEarned.values.fold<double>(1, (m, v) => v > m ? v : m);
+    return [
+      for (final cat in ['Sales', 'Printing', 'Services', 'Load', 'Online'])
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(
             children: [
-              Text(label, style: const TextStyle(color: ShopTheme.muted)),
-              const SizedBox(height: 4),
-              Text(
-                value,
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold,
+              SizedBox(width: 70, child: Text(cat)),
+              Expanded(
+                child: Container(
+                  height: 14,
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade200,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: FractionallySizedBox(
+                    alignment: Alignment.centerLeft,
+                    widthFactor: ((catEarned[cat] ?? 0) / max).clamp(0, 1),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: ShopTheme.navy,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                  ),
                 ),
               ),
+              const SizedBox(width: 8),
+              Text(rs(catEarned[cat] ?? 0)),
             ],
           ),
         ),
-      ),
-    ),
-  );
+    ];
+  }
 
-  @override
-  Widget build(BuildContext context) {
+  Future<void> _totalBreakdown(BuildContext context, ShopStore store) {
     final cash = store.cashBalance;
     final load = store.loadTotal();
     final online = store.onlineTotal();
     final total = store.totalMoneyNow();
-    final profit = store.profitOn(dateKey);
-    final profitLabel = Ui.isTodayKey(dateKey)
-        ? "Today's Profit (earned − expenses)"
-        : 'Profit — ${Ui.displayDate(dateKey)} (earned − expenses)';
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text(
-            'Money — tap a box for the breakdown',
-            style: TextStyle(fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 4),
-          Row(
-            children: [
-              _box(
-                'Cash in Shop',
-                rs(cash),
-                () => _breakdown(
-                  context,
-                  'Cash in Shop',
-                  'Cash in shop: ${rs(cash)}\n'
-                      'Opening today: ${rs(store.cashOpening)}\n'
-                      'Earned ${Ui.displayDate(dateKey)}: '
-                      '${rs(store.earnedOn(dateKey))}\n'
-                      'Expenses ${Ui.displayDate(dateKey)}: '
-                      '${rs(store.expensesOn(dateKey))}',
-                ),
-              ),
-              _box(
-                'Load Balance',
-                rs(load),
-                () => _breakdown(
-                  context,
-                  'Load Balance — per company',
-                  [
-                    for (final c in kLoadCompanies)
-                      '$c: ${rs(store.loadBalance(c))}',
-                    'Total: ${rs(load)}',
-                  ].join('\n'),
-                ),
-              ),
-            ],
-          ),
-          Row(
-            children: [
-              _box(
-                'Online Accounts',
-                rs(online),
-                () => _breakdown(
-                  context,
-                  'Online Accounts — per account',
-                  [
-                    for (final a in store.col('onlineAccounts'))
-                      '${a['name']}: ${rs((a['balance'] as num?)?.toDouble() ?? 0)}',
-                    'Total: ${rs(online)}',
-                  ].join('\n'),
-                ),
-              ),
-              _box(
-                'Total Money',
-                rs(total),
-                () => _breakdown(
-                  context,
-                  'Total Money',
-                  'Cash ${rs(cash)} + Load ${rs(load)} + Online ${rs(online)}'
-                      ' = ${rs(total)}',
-                ),
-              ),
-            ],
-          ),
-          Card(
-            color: profit >= 0
-                ? ShopTheme.green.withValues(alpha: .12)
-                : ShopTheme.orange.withValues(alpha: .12),
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(profitLabel),
-                  Text(
-                    rs(profit),
-                    style: const TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                ],
-              ),
-            ),
+    final unpaid = _unpaidThisMonth(store);
+    final secondary = store.secondaryTotal();
+    final (paid: paidCount, total: expenseCount) = store.monthlyPaidCount(
+      Ui.monthKey(),
+    );
+    final body = [
+      'Cash in Shop: ${rs(cash)}',
+      'Load Balance: ${rs(load)}',
+      'Online Accounts: ${rs(online)}',
+      'Primary Total: ${rs(total)}',
+      expenseCount == 0
+          ? 'Shop expenses this month: None added'
+          : unpaid > 0
+          ? '− Unpaid shop expenses this month ($paidCount of $expenseCount paid): − ${rs(unpaid)}'
+          : 'Shop expenses this month: All $expenseCount paid ✅',
+      'After shop expenses: ${rs(secondary)}',
+    ].join('\n');
+    return showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Total Money'),
+        content: Text(body),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Close'),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Wraps a bottom-nav tab screen (Services / Orders / Stock) as a pushed
+/// page with an AppBar + back button, so dashboard taps can open it.
+class _TabPageWrap extends StatelessWidget {
+  const _TabPageWrap({
+    required this.title,
+    required this.store,
+    required this.child,
+  });
+  final String title;
+  final ShopStore store;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: Text(title)),
+    body: child,
+  );
+}
+
+/// Revenue Overview — last 7 days. Two bar series per day: Earned
+/// (green) and Profit (navy). The Profit series follows the dashboard
+/// view toggle: Current = Primary Profit (Earned), With expenses =
+/// Profit after expenses (Earned − Spent).
+class _RevenueChartCard extends StatelessWidget {
+  const _RevenueChartCard({required this.store, required this.viewExpenses});
+  final ShopStore store;
+  final bool viewExpenses;
+
+  @override
+  Widget build(BuildContext context) {
+    final days = store.last7DaysRevenue();
+    final maxDay = days.fold<double>(1, (m, e) => e.amount > m ? e.amount : m);
+    // Per-day profit follows the view, same rule as the dashboard card.
+    // Build the 7 day keys (oldest first) to match last7DaysRevenue.
+    final now = DateTime.now();
+    final keys = [
+      for (var d = 6; d >= 0; d--)
+        Ui.dateKeyOf(now.subtract(Duration(days: d))),
+    ];
+    final profits = [
+      for (final k in keys)
+        viewExpenses ? store.profitOn(k) : store.earnedOn(k),
+    ];
+    final maxProfit = profits.fold<double>(1, (m, v) => v > m ? v : m);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Revenue Overview — last 7 days',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              viewExpenses
+                  ? 'Earned (green) · Profit after expenses (navy)'
+                  : 'Earned (green) · Primary Profit (navy)',
+              style: const TextStyle(color: ShopTheme.muted, fontSize: 12),
+            ),
+            const SizedBox(height: 8),
+            ...days.asMap().entries.map(
+              (e) => Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        SizedBox(width: 44, child: Text(e.value.label)),
+                        Expanded(
+                          child: Container(
+                            height: 12,
+                            decoration: BoxDecoration(
+                              color: Colors.grey.shade200,
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: FractionallySizedBox(
+                              alignment: Alignment.centerLeft,
+                              widthFactor: (e.value.amount / maxDay).clamp(
+                                0,
+                                1,
+                              ),
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color: ShopTheme.green,
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(rs(e.value.amount)),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Row(
+                      children: [
+                        const SizedBox(width: 44),
+                        Expanded(
+                          child: Container(
+                            height: 8,
+                            decoration: BoxDecoration(
+                              color: Colors.grey.shade200,
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: FractionallySizedBox(
+                              alignment: Alignment.centerLeft,
+                              widthFactor: (profits[e.key] / maxProfit).clamp(
+                                0,
+                                1,
+                              ),
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color: ShopTheme.navy,
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          rs(profits[e.key]),
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: ShopTheme.muted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../core/crash_log.dart';
+import '../core/theme.dart';
 import '../data/store.dart';
 
 /// Inherited holder for the [ShopStore] so pushed pages can find it.
@@ -85,4 +86,46 @@ Future<T?> pushStorePage<T>(
       builder: (_) => StoreScope(store: store, child: page),
     ),
   );
+}
+
+/// Delete flow used by EVERY list in the shop (sales, printing jobs,
+/// load rows, online txns, expenses, orders, to-dos, stock, customers,
+/// services, vendors, khata rows): show what the delete reverses FIRST
+/// (from [ShopStore.describeDelete]), confirm, delete with
+/// [ShopStore.deleteRecord], then a one-line SnackBar. Deleting a
+/// Customer / Stock item / Service never deletes its invoices or sales —
+/// the dialog text from describeDelete says so. Returns true when
+/// something was actually deleted.
+Future<bool> confirmDeleteRecord(
+  BuildContext context,
+  ShopStore store,
+  String coll,
+  String id,
+) async {
+  final description = store.describeDelete(coll, id);
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Delete this?'),
+      // describeDelete already ends with "This cannot be undone."
+      content: Text(description),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          style: FilledButton.styleFrom(backgroundColor: Colors.red),
+          child: const Text('Delete'),
+        ),
+      ],
+    ),
+  );
+  if (ok != true) return false;
+  await store.deleteRecord(coll, id);
+  if (context.mounted) {
+    Ui.snack(context, 'Deleted — $description');
+  }
+  return true;
 }
