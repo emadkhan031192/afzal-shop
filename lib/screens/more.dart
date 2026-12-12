@@ -2365,6 +2365,54 @@ class _SettingsPageState extends State<SettingsPage> {
               icon: const Icon(Icons.restore),
               label: const Text('Restore — paste JSON'),
             ),
+            const Divider(height: 32),
+            const Text(
+              'Danger zone',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Clear all deletes every sale, invoice, expense, print job, '
+              'load record and online transaction — on this phone AND on '
+              'the server — and no snapshot can bring them back. The '
+              'built-in Services List (the Printing price list) is kept. '
+              'Export a backup first.',
+              style: TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () async {
+                final ok = await showDialog<bool>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: const Text('Clear all shop data?'),
+                    content: const Text(
+                      'This deletes ALL shop data everywhere — sales, '
+                      'invoices, expenses, print jobs, load and online '
+                      'records — and it cannot be undone. Export a backup '
+                      'first if you need one.',
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, false),
+                        child: const Text('Cancel'),
+                      ),
+                      FilledButton(
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: const Text('Clear everything'),
+                      ),
+                    ],
+                  ),
+                );
+                if (ok != true) return;
+                await store.clearAllShopData();
+                if (context.mounted) {
+                  Ui.snack(context, 'All shop data cleared.');
+                }
+              },
+              icon: const Icon(Icons.delete_forever),
+              label: const Text('Clear all shop data'),
+            ),
           ],
         ),
       ),

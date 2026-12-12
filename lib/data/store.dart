@@ -111,6 +111,9 @@ class ShopStore extends ChangeNotifier {
     if (!_online) return false;
     try {
       await _loadFromFirestore();
+      // A re-applied snapshot can bring back stale rows; heal on the
+      // spot so deleted/cleared data cannot reappear after a retry.
+      await moneySelfHeal();
       _everSynced = true;
       lastSyncFailed = false;
       notifyListeners();
@@ -178,6 +181,15 @@ class ShopStore extends ChangeNotifier {
   /// resurrect them. Persisted in the profile doc under 'deletedIds'
   /// (capped at 2000, oldest dropped first).
   final Set<String> _deletedIds = {};
+
+  /// Clear sequence: bumped by [clearAllShopData] and stamped on the
+  /// profile doc ('clearSeq'). A snapshot whose clear sequence is older
+  /// than this one is pre-clear data and is dropped wholesale by
+  /// [applyRemoteSnapshot] — so a cleared shop can never come back from
+  /// a stale server copy, even though the old tombstones may have been
+  /// capped away.
+  int _clearSeq = 0;
+  int get clearSeq => _clearSeq;
 
   List<Map<String, dynamic>> col(String name) => _cols[name] ?? [];
 
@@ -262,15 +274,27 @@ class ShopStore extends ChangeNotifier {
 
   Future<void> _loadFromFirestore() async {
     final prof = await _profileRef().get();
+    int? serverClearSeq;
     if (prof.exists && prof.data() != null) {
       final d = prof.data()!;
       if (d['profile'] is Map) {
         profile = Map<String, dynamic>.from(d['profile'] as Map);
-        _deletedIds
-          ..clear()
-          ..addAll(
-            ((profile['deletedIds'] as List?) ?? []).map((e) => e.toString()),
-          );
+        // UNION the server tombstones into the local set — never replace
+        // it. The server profile may be stale (written by a store that
+        // loaded before a delete), and replacing would wipe local
+        // tombstones and let deleted docs resurrect on the next load.
+        _deletedIds.addAll(
+          ((profile['deletedIds'] as List?) ?? []).map((e) => e.toString()),
+        );
+        profile['deletedIds'] = _deletedIds.toList();
+        serverClearSeq = (profile['clearSeq'] as num?)?.toInt() ?? 0;
+        if (serverClearSeq > _clearSeq) {
+          // Another device cleared the shop after our last load: adopt
+          // the clear locally before applying the snapshot.
+          _applyClearLocal(serverClearSeq);
+        }
+        _clearSeq = _clearSeq > serverClearSeq ? _clearSeq : serverClearSeq;
+        profile['clearSeq'] = _clearSeq;
       }
       if (d['services'] is List) {
         services = (d['services'] as List)
@@ -299,18 +323,131 @@ class ShopStore extends ChangeNotifier {
         thankYouTemplate = d['thankYouTemplate'] as String;
       }
     }
+    final snapshot = <String, List<Map<String, dynamic>>>{};
     for (final c in kCollections) {
       final snap = await _ref(c).get();
-      _cols[c] = snap.docs
-          .map((d) => {'id': d.id, ...d.data()})
+      snapshot[c] = snap.docs
+          .map((doc) => {'id': doc.id, ...doc.data()})
+          .toList();
+    }
+    // Drops tombstoned ids and any pre-clear snapshot (see
+    // [applyRemoteSnapshot]); never resurrects deleted/cleared data.
+    applyRemoteSnapshot(snapshot, remoteClearSeq: serverClearSeq);
+    _refreshDerived();
+  }
+
+  /// Applies a Firestore snapshot (one doc list per collection) to the
+  /// local lists. This is the ONE place a snapshot may re-enter the
+  /// store, so every resurrection guard lives here:
+  /// * any doc whose id is tombstoned is dropped;
+  /// * a snapshot whose clear sequence is older than [clearSeq] is
+  ///   pre-clear data and is dropped wholesale;
+  /// * a newer clear sequence wipes the local shop first.
+  /// Only the collections present in [docs] are replaced.
+  void applyRemoteSnapshot(
+    Map<String, List<Map<String, dynamic>>> docs, {
+    int? remoteClearSeq,
+    Iterable<String>? deletedIds,
+  }) {
+    if (deletedIds != null) {
+      _deletedIds.addAll(deletedIds.map((e) => e.toString()));
+    }
+    if (remoteClearSeq != null && remoteClearSeq < _clearSeq) return;
+    if (remoteClearSeq != null && remoteClearSeq > _clearSeq) {
+      _applyClearLocal(remoteClearSeq);
+    }
+    for (final entry in docs.entries) {
+      if (!_cols.containsKey(entry.key)) continue;
+      _cols[entry.key] = entry.value
+          .map((e) => Map<String, dynamic>.from(e as Map))
           .where((row) => !_deletedIds.contains(row['id'] as String?))
           .toList();
     }
     _refreshDerived();
   }
 
+  /// Wipes every local list and resets the money bases to zero, adopting
+  /// clear sequence [seq]. The built-in Services List (the Printing price
+  /// list) is kept — wiping it would leave Quick Sale / invoices with
+  /// nothing to pick until the user re-adds every price by hand.
+  void _applyClearLocal(int seq) {
+    for (final c in kCollections) {
+      _cols[c]!.clear();
+    }
+    money = {
+      'cashBase': 0.0,
+      'loadBase': <String, dynamic>{},
+      'cashBalance': 0.0,
+      'cashOpening': 0.0,
+      'loadBalances': <String, dynamic>{},
+      'onlineRates': {'send': 10.0, 'withdraw': 20.0},
+      'commissionPacks': <Map<String, dynamic>>[],
+      'ledgerMigrated': true,
+      'clearSeq': seq,
+    };
+    profile['monthlyShopExpenses'] = [];
+    _clearSeq = seq;
+    profile['clearSeq'] = seq;
+    _refreshDerived();
+  }
+
+  /// Clear All: wipes the whole shop — every local list, every Firestore
+  /// document in every collection, all money bases back to Rs 0 — and
+  /// tombstones every id it removes plus a new clear sequence, so no
+  /// snapshot taken before the clear can ever bring the data back. The
+  /// four default online accounts are re-created empty (opening Rs 0)
+  /// and the built-in Services List is kept (see [_applyClearLocal]).
+  Future<void> clearAllShopData() async {
+    final idsByColl = <String, List<String>>{};
+    final allIds = <String>{};
+    for (final c in kCollections) {
+      final ids = col(c)
+          .map((r) => (r['id'] as String?) ?? '')
+          .where((id) => id.isNotEmpty)
+          .toList();
+      idsByColl[c] = ids;
+      allIds.addAll(ids);
+    }
+    for (final s in services) {
+      final id = (s['id'] as String?) ?? '';
+      if (id.isNotEmpty) allIds.add(id);
+    }
+    _tombstone(allIds);
+    _clearSeq++;
+    profile['clearSeq'] = _clearSeq;
+    _applyClearLocal(_clearSeq);
+    if (_online) {
+      for (final entry in idsByColl.entries) {
+        for (final id in entry.value) {
+          try {
+            await _ref(entry.key).doc(id).delete();
+            _everSynced = true;
+          } catch (_) {
+            lastSyncFailed = true;
+          }
+        }
+      }
+    }
+    for (final name in kDefaultOnlineAccounts) {
+      await add('onlineAccounts', {
+        'name': name,
+        'opening': 0.0,
+        'balance': 0.0,
+        'date': Ui.todayKey(),
+      });
+    }
+    _refreshDerived();
+    await _saveProfileDoc();
+    notifyListeners();
+  }
+
   Future<void> _saveProfileDoc() async {
     if (!_online) return;
+    // Always write the CURRENT tombstones + clear sequence: a store
+    // that loaded before a delete/clear must never overwrite them with
+    // a stale profile that lacks them.
+    profile['deletedIds'] = _deletedIds.toList();
+    profile['clearSeq'] = _clearSeq;
     await _profileRef().set({
       'profile': profile,
       'services': services,
@@ -347,6 +484,10 @@ class ShopStore extends ChangeNotifier {
 
   Future<String> add(String coll, Map<String, dynamic> data) async {
     final id = data['id'] as String? ?? newId(coll);
+    // A tombstoned id must never come back — not from a snapshot, a
+    // restore, or a stale in-memory copy. Fresh ids never collide with
+    // tombstones, so legit creates are unaffected.
+    if (_deletedIds.contains(id)) return id;
     final row = {'id': id, ...data};
     _cols[coll]!.add(row);
     notifyListeners();
@@ -2773,11 +2914,23 @@ class ShopStore extends ChangeNotifier {
         {
           final job = _byId('printing', id);
           if (job == null) break;
-          await rmLedgerWhere(
-            (t) =>
-                (t['recordId'] as String?) == id ||
-                (t['ref'] as String?) == 'PRT-$id',
-          );
+          // The job's money may sit on the PRT- row (canonical) or on
+          // an SL- row posted for its sale record by an old self-heal
+          // backfill — remove both, or the SL- row survives as a stuck
+          // orphan earning.
+          final saleIds = col('sales')
+              .where((s) => s['printJobId'] == id)
+              .map((s) => s['id'] as String)
+              .toSet();
+          bool isJobRow(Map<String, dynamic> t) {
+            final recordId = (t['recordId'] as String?) ?? '';
+            final ref = (t['ref'] as String?) ?? '';
+            if (recordId == id || ref == 'PRT-$id') return true;
+            if (saleIds.contains(recordId)) return true;
+            return saleIds.any((s) => ref == 'SL-$s');
+          }
+
+          await rmLedgerWhere(isJobRow);
           await rmSalesWhere(
             (s) => s['printJobId'] == id || s['id'] == 'PRT-$id',
           );
@@ -3100,162 +3253,520 @@ class ShopStore extends ChangeNotifier {
 
   // ---------- Self-heal ----------
 
-  Map<String, dynamic>? _findPkgForTxn(Map<String, dynamic> t) {
-    final recordId = (t['recordId'] as String?) ?? '';
-    if (recordId.isNotEmpty) {
-      final r = _byId('loadTxns', recordId);
-      if (r != null && r['kind'] == 'buy') return r;
-    }
+  /// Exact link of one ledger row to the record that backs it, as a
+  /// `'collection:id'` key — or `'invoice:<number>'` for invoice group
+  /// rows (one invoice backs several group rows, so invoice keys are
+  /// never single-claim). Returns null when the row names no record
+  /// that still exists. No fuzzy guessing here: same-date/same-amount
+  /// matching lives only in [_claimFuzzy], one-to-one.
+  String? _exactRecordKey(Map<String, dynamic> t) {
+    final kind = (t['kind'] as String?) ?? '';
+    final cat = (t['cat'] as String?) ?? '';
     final ref = (t['ref'] as String?) ?? '';
-    if (ref.startsWith('PKG-')) {
-      final r = _byId('loadTxns', ref.substring(4));
-      if (r != null && r['kind'] == 'buy') return r;
-    }
-    final c = col('loadTxns')
-        .where(
-          (p) =>
-              p['kind'] == 'buy' &&
-              p['company'] == t['company'] &&
-              p['date'] == t['date'] &&
-              (_num(p, 'invested') - _num(t, 'amount')).abs() < 0.01,
-        )
-        .toList();
-    return c.length == 1 ? c.first : null;
-  }
-
-  Map<String, dynamic>? _findSellForTxn(Map<String, dynamic> t) {
     final recordId = (t['recordId'] as String?) ?? '';
-    if (recordId.isNotEmpty) {
-      final r = _byId('loadTxns', recordId);
-      if (r != null && r['kind'] == 'sell') return r;
-    }
-    final ref = (t['ref'] as String?) ?? '';
-    if (ref.startsWith('SELL-')) {
-      final r = _byId('loadTxns', ref.substring(5));
-      if (r != null && r['kind'] == 'sell') return r;
-    }
-    if (ref.startsWith('LD-')) {
-      final r = _byId('loadTxns', ref.substring(3));
-      if (r != null && r['kind'] == 'sell') return r;
-    }
-    final c = col('loadTxns')
-        .where(
-          (p) =>
-              p['kind'] == 'sell' &&
-              p['date'] == t['date'] &&
-              (_num(p, 'given') - _num(t, 'amount')).abs() < 0.01,
-        )
-        .toList();
-    return c.length == 1 ? c.first : null;
-  }
-
-  Map<String, dynamic>? _findEtxnForTxn(Map<String, dynamic> t) {
-    final recordId = (t['recordId'] as String?) ?? '';
-    if (recordId.isNotEmpty) return _byId('etxns', recordId);
-    final ref = (t['ref'] as String?) ?? '';
-    if (ref.startsWith('ET-')) return _byId('etxns', ref.substring(3));
-    final c = col('etxns')
-        .where(
-          (e) =>
-              e['provider'] == t['account'] &&
-              e['date'] == t['date'] &&
-              (_num(e, 'amount') - _num(t, 'amount')).abs() < 0.01,
-        )
-        .toList();
-    return c.length == 1 ? c.first : null;
-  }
-
-  Map<String, dynamic>? _findExpForTxn(Map<String, dynamic> t) {
-    final recordId = (t['recordId'] as String?) ?? '';
-    if (recordId.isNotEmpty) return _byId('expenses', recordId);
-    final ref = (t['ref'] as String?) ?? '';
-    if (ref.startsWith('EXP-')) return _byId('expenses', ref.substring(4));
-    return null;
-  }
-
-  /// A printing ledger row (any kind, cat 'printing') is an orphan ONLY
-  /// when NO record backs it in ANY of these places, checked in order:
-  /// 1. an invoice with this invoiceNo; 2. a print job / sale by ref or
-  /// recordId (`PRT-` + job id, or the job/sale id itself); 3. a Quick Sale
-  /// QS- record by ref / recordId; 4. a printing sale on the same date
-  /// for the same amount; 5. a print job on the same date for the same
-  /// total; 6. an invoice line on the same date for the same total.
-  Map<String, dynamic>? _findPrintingLink(Map<String, dynamic> t) {
-    final amt = _num(t, 'amount') != 0
-        ? _num(t, 'amount')
-        : _num(t, 'profitDelta');
     final invNo = (t['invoiceNo'] as String?) ?? '';
+    String? live(String coll, String id, [String? mustKind]) {
+      if (id.isEmpty || _deletedIds.contains(id)) return null;
+      final rec = _byId(coll, id);
+      if (rec == null) return null;
+      if (mustKind != null && rec['kind'] != mustKind) return null;
+      return '$coll:$id';
+    }
+
     if (invNo.isNotEmpty) {
-      final v = _findInvoice(invNo);
-      if (v != null) return {'kind': 'invoice', 'rec': v};
+      final inv = _findInvoice(invNo);
+      if (inv != null) return 'invoice:$invNo';
     }
-    final ref = (t['ref'] as String?) ?? '';
-    final recId = (t['recordId'] as String?) ?? '';
-    var prtId = '';
-    if (ref.startsWith('PRT-')) {
-      prtId = ref.substring(4);
-    } else if (recId.startsWith('PRT-')) {
-      prtId = recId.substring(4);
+    if (ref.startsWith('INV-')) {
+      final inv = _findInvoice(ref.substring(4));
+      if (inv != null) return 'invoice:${ref.substring(4)}';
     }
-    if (prtId.isNotEmpty) {
-      final j = _byId('printing', prtId);
-      if (j != null) return {'kind': 'job', 'rec': j};
-      final s = _byId('sales', 'PRT-$prtId');
-      if (s != null) return {'kind': 'sale', 'rec': s};
+    if (cat == 'printing') {
+      String? prtId;
+      if (ref.startsWith('PRT-')) {
+        prtId = ref.substring(4);
+      } else if (recordId.startsWith('PRT-')) {
+        prtId = recordId.substring(4);
+      }
+      if (prtId != null) {
+        return live('printing', prtId) ?? live('sales', 'PRT-$prtId');
+      }
+      if (recordId.isNotEmpty) {
+        return live('printing', recordId) ?? live('sales', recordId);
+      }
+      if (ref.isNotEmpty) return live('sales', ref);
+      return null;
     }
-    if (recId.isNotEmpty) {
-      final j = _byId('printing', recId);
-      if (j != null) return {'kind': 'job', 'rec': j};
-      final s = _byId('sales', recId);
-      if (s != null) return {'kind': 'sale', 'rec': s};
-      final v = _findInvoice(recId);
-      if (v != null) return {'kind': 'invoice', 'rec': v};
-    }
-    if (ref.isNotEmpty) {
-      final s = _byId('sales', ref);
-      if (s != null) return {'kind': 'sale', 'rec': s};
-      final v = _findInvoice(ref);
-      if (v != null) return {'kind': 'invoice', 'rec': v};
-    }
-    if (amt > 0) {
-      final date = (t['date'] as String?) ?? '';
-      final s = col('sales')
-          .where(
-            (x) =>
-                x['type'] == 'printing' &&
-                x['date'] == date &&
-                (_num(x, 'amount') - amt).abs() < 0.01,
-          )
-          .firstOrNull;
-      if (s != null) return {'kind': 'sale', 'rec': s};
-      final jobs = col('printing')
-          .where(
-            (j) => j['date'] == date && (_num(j, 'total') - amt).abs() < 0.01,
-          )
-          .toList();
-      if (jobs.isNotEmpty) return {'kind': 'job', 'rec': jobs.first};
-      for (final inv in col('invoices')) {
-        if (inv['date'] != date) continue;
-        final lines = (inv['lines'] as List?) ?? [];
-        for (final l in lines) {
-          final lm = Map<String, dynamic>.from(l as Map);
-          if ((_num(lm, 'total') - amt).abs() > 0.01) continue;
-          if (lm['kind'] == 'printing' ||
-              (lm['kind'] == 'service' &&
-                  _isPrintServiceName((lm['name'] as String?) ?? ''))) {
-            return {'kind': 'invoice', 'rec': inv};
+    switch (kind) {
+      case 'load_buy':
+        return live('loadTxns', recordId, 'buy') ??
+            (ref.startsWith('PKG-')
+                ? live('loadTxns', ref.substring(4), 'buy')
+                : null) ??
+            live('loadTxns', ref, 'buy');
+      case 'load_sell':
+        if (ref.startsWith('RCH-')) {
+          return live('sales', ref) ?? live('sales', recordId);
+        }
+        return live('loadTxns', recordId, 'sell') ??
+            (ref.startsWith('SELL-')
+                ? live('loadTxns', ref.substring(5), 'sell')
+                : null) ??
+            (ref.startsWith('LD-')
+                ? live('loadTxns', ref.substring(3), 'sell')
+                : null) ??
+            live('loadTxns', ref, 'sell');
+      case 'online_send':
+      case 'online_withdraw':
+      case 'online_deposit':
+        return live('etxns', recordId) ??
+            (ref.startsWith('ET-') ? live('etxns', ref.substring(3)) : null) ??
+            live('etxns', ref);
+      case 'expense':
+        return live('expenses', recordId) ??
+            (ref.startsWith('EXP-')
+                ? live('expenses', ref.substring(4))
+                : null) ??
+            live('expenses', ref);
+      case 'cash_in':
+        if (recordId.isNotEmpty) {
+          final k = live('sales', recordId);
+          if (k != null) return k;
+        }
+        if (ref.startsWith('CI-')) return live('sales', ref);
+        return null;
+      case 'sale':
+        if (recordId.isNotEmpty) {
+          final k = live('sales', recordId);
+          if (k != null) return k;
+        }
+        if (ref.startsWith('SL-')) return live('sales', ref.substring(3));
+        if (ref.isNotEmpty) return live('sales', ref);
+        return null;
+      case 'service':
+        if (recordId.isNotEmpty) {
+          final k = live('sales', recordId) ?? live('orders', recordId);
+          if (k != null) return k;
+        }
+        if (ref.startsWith('SL-')) {
+          return live('sales', ref.substring(3)) ??
+              live('orders', ref.substring(3));
+        }
+        if (ref.isNotEmpty) {
+          return live('sales', ref) ?? live('orders', ref);
+        }
+        return null;
+      default:
+        for (final id in [recordId, ref]) {
+          if (id.isEmpty) continue;
+          for (final c in kCollections) {
+            final k = live(c, id);
+            if (k != null) return k;
           }
+        }
+        return null;
+    }
+  }
+
+  /// Amount a ledger row is matched on: its turnover, or its profit
+  /// when it carries no turnover (e.g. a bare bonus leg).
+  static double _rowAmount(Map<String, dynamic> t) {
+    final a = _num(t, 'amount');
+    return a != 0 ? a : _num(t, 'profitDelta');
+  }
+
+  /// Fuzzy signature of an unlinked ledger row — the pool of records
+  /// that could back it, and the values they must match. Null for kinds
+  /// with no fuzzy pool (expense, cash_in, bonus): those prune unless
+  /// exactly linked.
+  String? _fuzzySignature(Map<String, dynamic> t) {
+    final kind = (t['kind'] as String?) ?? '';
+    final cat = (t['cat'] as String?) ?? '';
+    final date = (t['date'] as String?) ?? '';
+    if (cat == 'printing') return 'print|$date|${_rowAmount(t)}';
+    switch (kind) {
+      case 'load_buy':
+        return 'buy|${t['company']}|$date|${_num(t, 'amount')}';
+      case 'load_sell':
+        return 'sell|$date|${_num(t, 'amount')}';
+      case 'online_send':
+      case 'online_withdraw':
+      case 'online_deposit':
+        return 'etxn|${t['account']}|$date|${_num(t, 'amount')}';
+      case 'sale':
+      case 'service':
+        return 'sale|$date|${_rowAmount(t)}';
+      default:
+        return null;
+    }
+  }
+
+  /// How many records could back [sig] at all (the pool size).
+  int _fuzzyAvailable(String sig) {
+    final p = sig.split('|');
+    bool amt(double v, String s) =>
+        (v - (double.tryParse(s) ?? -1)).abs() < 0.01;
+    switch (p[0]) {
+      case 'buy':
+        return col('loadTxns')
+            .where(
+              (r) =>
+                  r['kind'] == 'buy' &&
+                  r['company'] == p[1] &&
+                  r['date'] == p[2] &&
+                  amt(_num(r, 'invested'), p[3]),
+            )
+            .length;
+      case 'sell':
+        return col('loadTxns')
+            .where(
+              (r) =>
+                  r['kind'] == 'sell' &&
+                  r['date'] == p[1] &&
+                  amt(_num(r, 'given'), p[2]),
+            )
+            .length;
+      case 'etxn':
+        return col('etxns')
+            .where(
+              (r) =>
+                  r['provider'] == p[1] &&
+                  r['date'] == p[2] &&
+                  amt(_num(r, 'amount'), p[3]),
+            )
+            .length;
+      case 'sale':
+        return col('sales')
+            .where(
+              (s) =>
+                  s['date'] == p[1] &&
+                  amt(_num(s, 'amount'), p[2]) &&
+                  ((s['invoice'] as String?) ?? '').isEmpty &&
+                  ((s['invoiceNo'] as String?) ?? '').isEmpty &&
+                  ((s['printJobId'] as String?) ?? '').isEmpty &&
+                  ((s['loadTxnId'] as String?) ?? '').isEmpty &&
+                  ((s['etxnId'] as String?) ?? '').isEmpty,
+            )
+            .length;
+      case 'print':
+        var n = col('printing')
+            .where((j) => j['date'] == p[1] && amt(_num(j, 'total'), p[2]))
+            .length;
+        n += col('sales')
+            .where(
+              (s) =>
+                  s['type'] == 'printing' &&
+                  s['date'] == p[1] &&
+                  amt(_num(s, 'amount'), p[2]) &&
+                  ((s['printJobId'] as String?) ?? '').isEmpty &&
+                  ((s['invoiceNo'] as String?) ?? '').isEmpty,
+            )
+            .length;
+        for (final inv in col('invoices')) {
+          if (inv['date'] != p[1]) continue;
+          for (final l in (inv['lines'] as List?) ?? []) {
+            final lm = Map<String, dynamic>.from(l as Map);
+            if (!amt(_num(lm, 'total'), p[2])) continue;
+            if (lm['kind'] == 'printing' ||
+                (lm['kind'] == 'service' &&
+                    _isPrintServiceName((lm['name'] as String?) ?? ''))) {
+              n++;
+            }
+          }
+        }
+        return n;
+    }
+    return 0;
+  }
+
+  /// How many already-kept rows already consume [sig]'s pool.
+  int _fuzzyUsed(String sig, List<Map<String, dynamic>> kept) {
+    final p = sig.split('|');
+    bool amt(double v, String s) =>
+        (v - (double.tryParse(s) ?? -1)).abs() < 0.01;
+    switch (p[0]) {
+      case 'buy':
+        return kept
+            .where(
+              (t) =>
+                  t['kind'] == 'load_buy' &&
+                  t['company'] == p[1] &&
+                  t['date'] == p[2] &&
+                  amt(_num(t, 'amount'), p[3]),
+            )
+            .length;
+      case 'sell':
+        return kept
+            .where(
+              (t) =>
+                  t['kind'] == 'load_sell' &&
+                  !((t['ref'] as String?) ?? '').startsWith('RCH-') &&
+                  t['date'] == p[1] &&
+                  amt(_num(t, 'amount'), p[2]),
+            )
+            .length;
+      case 'etxn':
+        return kept
+            .where(
+              (t) =>
+                  ((t['kind'] as String?) ?? '').startsWith('online_') &&
+                  t['account'] == p[1] &&
+                  t['date'] == p[2] &&
+                  amt(_num(t, 'amount'), p[3]),
+            )
+            .length;
+      case 'sale':
+        return kept
+            .where(
+              (t) =>
+                  (t['kind'] == 'sale' || t['kind'] == 'service') &&
+                  ((t['invoiceNo'] as String?) ?? '').isEmpty &&
+                  t['date'] == p[1] &&
+                  amt(_rowAmount(t), p[2]),
+            )
+            .length;
+      case 'print':
+        return kept
+            .where(
+              (t) =>
+                  t['cat'] == 'printing' &&
+                  t['date'] == p[1] &&
+                  amt(_rowAmount(t), p[2]),
+            )
+            .length;
+    }
+    return 0;
+  }
+
+  /// Claims one as-yet-unclaimed record from [sig]'s pool for the
+  /// unlinked row [t] and stamps the row's ref / recordId / invoiceNo
+  /// so the next delete is exact. Returns false when every matching
+  /// record is already claimed (the row is then an orphan).
+  bool _claimFuzzy(Map<String, dynamic> t, String sig, Set<String> claimed) {
+    final p = sig.split('|');
+    bool amt(double v, String s) =>
+        (v - (double.tryParse(s) ?? -1)).abs() < 0.01;
+    bool claim(String key, void Function() stamp) {
+      if (claimed.contains(key)) return false;
+      claimed.add(key);
+      stamp();
+      return true;
+    }
+
+    switch (p[0]) {
+      case 'buy':
+        for (final r in col('loadTxns')) {
+          if (r['kind'] != 'buy' ||
+              r['company'] != p[1] ||
+              r['date'] != p[2] ||
+              !amt(_num(r, 'invested'), p[3])) {
+            continue;
+          }
+          final id = r['id'] as String;
+          if (claim('loadTxns:$id', () {
+            if (((t['ref'] as String?) ?? '').isEmpty) t['ref'] = 'PKG-$id';
+            if (((t['recordId'] as String?) ?? '').isEmpty) {
+              t['recordId'] = id;
+            }
+          })) {
+            return true;
+          }
+        }
+        return false;
+      case 'sell':
+        for (final r in col('loadTxns')) {
+          if (r['kind'] != 'sell' ||
+              r['date'] != p[1] ||
+              !amt(_num(r, 'given'), p[2])) {
+            continue;
+          }
+          final id = r['id'] as String;
+          if (claim('loadTxns:$id', () {
+            if (((t['ref'] as String?) ?? '').isEmpty) {
+              t['ref'] = 'SELL-$id';
+            }
+            if (((t['recordId'] as String?) ?? '').isEmpty) {
+              t['recordId'] = id;
+            }
+          })) {
+            return true;
+          }
+        }
+        return false;
+      case 'etxn':
+        for (final r in col('etxns')) {
+          if (r['provider'] != p[1] ||
+              r['date'] != p[2] ||
+              !amt(_num(r, 'amount'), p[3])) {
+            continue;
+          }
+          final id = r['id'] as String;
+          if (claim('etxns:$id', () {
+            if (((t['ref'] as String?) ?? '').isEmpty) t['ref'] = 'ET-$id';
+            if (((t['recordId'] as String?) ?? '').isEmpty) {
+              t['recordId'] = id;
+            }
+          })) {
+            return true;
+          }
+        }
+        return false;
+      case 'sale':
+        for (final s in col('sales')) {
+          if (s['date'] != p[1] ||
+              !amt(_num(s, 'amount'), p[2]) ||
+              ((s['invoice'] as String?) ?? '').isNotEmpty ||
+              ((s['invoiceNo'] as String?) ?? '').isNotEmpty ||
+              ((s['printJobId'] as String?) ?? '').isNotEmpty ||
+              ((s['loadTxnId'] as String?) ?? '').isNotEmpty ||
+              ((s['etxnId'] as String?) ?? '').isNotEmpty) {
+            continue;
+          }
+          final id = s['id'] as String;
+          if (claim('sales:$id', () {
+            if (((t['recordId'] as String?) ?? '').isEmpty) {
+              t['recordId'] = id;
+            }
+            if (((t['ref'] as String?) ?? '').isEmpty) t['ref'] = 'SL-$id';
+          })) {
+            return true;
+          }
+        }
+        return false;
+      case 'print':
+        for (final j in col('printing')) {
+          if (j['date'] != p[1] || !amt(_num(j, 'total'), p[2])) continue;
+          final id = j['id'] as String;
+          if (claim('printing:$id', () {
+            if (((t['ref'] as String?) ?? '').isEmpty) t['ref'] = 'PRT-$id';
+            if (((t['recordId'] as String?) ?? '').isEmpty) {
+              t['recordId'] = id;
+            }
+          })) {
+            return true;
+          }
+        }
+        for (final s in col('sales')) {
+          if (s['type'] != 'printing' ||
+              s['date'] != p[1] ||
+              !amt(_num(s, 'amount'), p[2]) ||
+              ((s['printJobId'] as String?) ?? '').isNotEmpty ||
+              ((s['invoiceNo'] as String?) ?? '').isNotEmpty) {
+            continue;
+          }
+          final id = s['id'] as String;
+          if (claim('sales:$id', () {
+            if (((t['recordId'] as String?) ?? '').isEmpty) {
+              t['recordId'] = id;
+            }
+            if (((t['ref'] as String?) ?? '').isEmpty) t['ref'] = 'SL-$id';
+          })) {
+            return true;
+          }
+        }
+        for (final inv in col('invoices')) {
+          if (inv['date'] != p[1]) continue;
+          final number =
+              (inv['number'] as String?) ?? (inv['id'] as String?) ?? '';
+          final lines = (inv['lines'] as List?) ?? [];
+          for (var i = 0; i < lines.length; i++) {
+            final lm = Map<String, dynamic>.from(lines[i] as Map);
+            if (!amt(_num(lm, 'total'), p[2])) continue;
+            if (lm['kind'] != 'printing' &&
+                !(lm['kind'] == 'service' &&
+                    _isPrintServiceName((lm['name'] as String?) ?? ''))) {
+              continue;
+            }
+            if (claim('invline:$number:$i', () {
+              if (((t['invoiceNo'] as String?) ?? '').isEmpty) {
+                t['invoiceNo'] = number;
+              }
+            })) {
+              return true;
+            }
+          }
+        }
+        return false;
+    }
+    return false;
+  }
+
+  /// Removes records whose parent is gone: a sale / print job / etxn /
+  /// order / to-do naming an invoice that no longer exists, or a sale
+  /// naming a load txn / etxn / print job / order that no longer
+  /// exists. Such records must not render in any list, and the backfill
+  /// below must never re-post their money. Returns the removed ids
+  /// (already tombstoned).
+  Future<List<String>> _pruneOrphanRecords() async {
+    final removed = <String>[];
+    bool invoiceGone(String? no) =>
+        (no ?? '').startsWith('INV-') && _findInvoice(no!) == null;
+    // Two passes: parents first, then the sales that point at them.
+    for (var pass = 0; pass < 2; pass++) {
+      for (final j in List.of(col('printing'))) {
+        if (invoiceGone(j['invoiceNo'] as String?)) {
+          removed.add(j['id'] as String);
+          await remove('printing', j['id'] as String);
+        }
+      }
+      for (final e in List.of(col('etxns'))) {
+        if (invoiceGone(e['invoiceNo'] as String?)) {
+          removed.add(e['id'] as String);
+          await remove('etxns', e['id'] as String);
+        }
+      }
+      for (final o in List.of(col('orders'))) {
+        if (invoiceGone(o['invoiceNo'] as String?)) {
+          removed.add(o['id'] as String);
+          await remove('orders', o['id'] as String);
+        }
+      }
+      for (final td in List.of(col('todos'))) {
+        final invGone = invoiceGone(td['invoiceNo'] as String?);
+        final orderGone =
+            ((td['orderId'] as String?) ?? '').isNotEmpty &&
+            _byId('orders', td['orderId'] as String) == null;
+        if (invGone || orderGone) {
+          removed.add(td['id'] as String);
+          await remove('todos', td['id'] as String);
+        }
+      }
+      for (final s in List.of(col('sales'))) {
+        final id = s['id'] as String;
+        final invGone =
+            invoiceGone(s['invoiceNo'] as String?) ||
+            invoiceGone(s['invoice'] as String?);
+        final loadGone =
+            ((s['loadTxnId'] as String?) ?? '').isNotEmpty &&
+            _byId('loadTxns', s['loadTxnId'] as String) == null;
+        final etxnGone =
+            ((s['etxnId'] as String?) ?? '').isNotEmpty &&
+            _byId('etxns', s['etxnId'] as String) == null;
+        final jobGone =
+            ((s['printJobId'] as String?) ?? '').isNotEmpty &&
+            _byId('printing', s['printJobId'] as String) == null;
+        final orderGone =
+            ((s['orderId'] as String?) ?? '').isNotEmpty &&
+            _byId('orders', s['orderId'] as String) == null;
+        if (invGone || loadGone || etxnGone || jobGone || orderGone) {
+          removed.add(id);
+          await remove('sales', id);
         }
       }
     }
-    return null;
+    if (removed.isNotEmpty) _tombstone(removed);
+    return removed;
   }
 
-  /// Self-heal (run in init() and on dashboard render — the UI can call
-  /// this): prunes orphan ledger rows of EVERY kind (including
-  /// printing, via the six-source check), backfills missing rows for
-  /// records that have money effects but no ledger row, drops legacy
-  /// Settings-opening rows, then recomputes. Returns the counts.
+  /// Self-heal (run in init(), on retrySync, and after a restore — the
+  /// UI can call this too): drops tombstoned rows, prunes orphan ledger
+  /// rows of EVERY kind (exact link first; unlinked rows survive only
+  /// by claiming an as-yet-unclaimed matching record, one-to-one, so a
+  /// same-day/same-amount twin can never hide an orphan), dedupes two
+  /// rows on one record, prunes records whose parent is gone, backfills
+  /// missing rows for records that have money effects but no ledger row,
+  /// drops legacy Settings-opening rows, then recomputes. Returns the
+  /// counts.
   Future<Map<String, int>> moneySelfHeal() async {
     var pruned = 0;
     var backfilled = 0;
@@ -3269,13 +3780,51 @@ class ShopStore extends ChangeNotifier {
       (t) => (t['recordId'] as String?) == id || (t['ref'] as String?) == id,
     );
 
+    /// True when a sale's money is already posted — directly (recordId /
+    /// ref is the sale id) or via its print job's PRT- row. The old
+    /// backfill only checked the sale id, so every Quick/Linked print
+    /// job got a SECOND SL- row on open and its Rs 200 doubled.
+    bool saleHasLedger(Map<String, dynamic> s) {
+      final id = s['id'] as String;
+      if (hasLedgerForRecord(id)) return true;
+      if (moneyTxns.any((t) => (t['ref'] as String?) == 'SL-$id')) {
+        return true;
+      }
+      final jobId = (s['printJobId'] as String?) ?? '';
+      if (jobId.isNotEmpty) {
+        return moneyTxns.any(
+          (t) =>
+              (t['recordId'] as String?) == jobId ||
+              (t['ref'] as String?) == 'PRT-$jobId',
+        );
+      }
+      return false;
+    }
+
     // --- Prune ---
+    // Phase 0: a tombstoned id must not sit in any local list, even if
+    // it got back in via a restore or a stale copy.
+    var droppedTombstoned = 0;
+    for (final c in kCollections) {
+      final before = _cols[c]!.length;
+      _cols[c]!.removeWhere((r) => _deletedIds.contains(r['id'] as String?));
+      droppedTombstoned += before - _cols[c]!.length;
+    }
+    services.removeWhere((s) => _deletedIds.contains(s['id'] as String?));
+
+    // Phase 1 — exact links only. A row is kept iff its recordId / ref /
+    // invoiceNo resolves to a record that still exists. Udhar payments
+    // and (non-Settings) opening rows have no record collection and are
+    // always kept; bonus rows have no bonus records and are always
+    // pruned. (The old code kept unlinked 'sale'/'service' rows
+    // unconditionally and let fuzzy same-date/same-amount matches adopt
+    // orphans — that is how the stuck Rs 120 / Rs 200 survived.)
+    final kept = <Map<String, dynamic>>[];
+    final deferred = <Map<String, dynamic>>[];
+    final claimed = <String>{};
     for (final t in List.of(moneyTxns)) {
       final id = t['id'] as String;
       final kind = (t['kind'] as String?) ?? '';
-      final cat = (t['cat'] as String?) ?? '';
-      final ref = (t['ref'] as String?) ?? '';
-      final recordId = (t['recordId'] as String?) ?? '';
       // Legacy Settings-opening rows: the value is already in base.
       if (kind == 'opening' &&
           ((t['desc'] as String?) ?? '').contains('changed in Settings')) {
@@ -3283,102 +3832,95 @@ class ShopStore extends ChangeNotifier {
         droppedLegacy++;
         continue;
       }
-      if (kind == 'opening') continue; // other openings are real.
-      if (cat == 'printing') {
-        final link = _findPrintingLink(t);
-        if (link == null) {
-          prunedIds.add(id);
-          pruned++;
-          continue;
-        }
-        if (link['kind'] == 'job' && (ref.isEmpty || recordId.isEmpty)) {
-          if (ref.isEmpty) t['ref'] = 'PRT-${link['rec']['id']}';
-          if (recordId.isEmpty) t['recordId'] = link['rec']['id'];
-          stamped++;
-        } else if (link['kind'] == 'invoice' &&
-            ((t['invoiceNo'] as String?) ?? '').isEmpty) {
-          t['invoiceNo'] =
-              (link['rec']['number'] as String?) ?? link['rec']['id'];
-          stamped++;
-        }
+      if (kind == 'opening' || kind == 'udhar_pay') {
+        kept.add(t);
         continue;
       }
-      var missing = false;
-      if (kind == 'load_buy') {
-        missing = _findPkgForTxn(t) == null;
-      } else if (kind == 'load_sell') {
-        if (ref.startsWith('RCH-')) {
-          missing = _byId('sales', ref) == null;
-        } else {
-          missing = _findSellForTxn(t) == null;
-        }
-      } else if (kind == 'online_send' ||
-          kind == 'online_withdraw' ||
-          kind == 'online_deposit') {
-        missing = _findEtxnForTxn(t) == null;
-      } else if (kind == 'expense') {
-        missing = _findExpForTxn(t) == null;
-      } else if (kind == 'cash_in') {
-        missing = ref.startsWith('CI-') ? _byId('sales', ref) == null : true;
-      } else if (kind == 'bonus') {
-        missing = true; // no bonus records exist in the app
-      } else if (kind == 'sale') {
-        final invNo = (t['invoiceNo'] as String?) ?? '';
-        if (invNo.isNotEmpty) missing = _findInvoice(invNo) == null;
-        // Unlinked sale rows are kept (cannot prove them orphan).
-      } else if (kind == 'service') {
-        if (recordId.isNotEmpty) {
-          missing = _byId('sales', recordId) == null;
-        } else if (ref.startsWith('SL-')) {
-          missing = _byId('orders', ref.substring(3)) == null;
-        }
-      }
-      // udhar_pay rows have no linked record collection: always kept.
-      if (missing) {
+      if (kind == 'bonus') {
         prunedIds.add(id);
         pruned++;
         continue;
       }
-      // Stamp the exact link so the next delete is exact.
-      if (kind == 'load_buy' && (ref.isEmpty || recordId.isEmpty)) {
-        final rec = _findPkgForTxn(t);
-        if (rec != null) {
-          if (ref.isEmpty) t['ref'] = 'PKG-${rec['id']}';
-          if (recordId.isEmpty) t['recordId'] = rec['id'];
-          stamped++;
+      final key = _exactRecordKey(t);
+      if (key != null) {
+        kept.add(t);
+        if (!key.startsWith('invoice:')) claimed.add(key);
+        continue;
+      }
+      deferred.add(t);
+    }
+    // Phase 1b — one row per record. Two rows linked to the same record
+    // (e.g. a PRT- row plus a backfilled SL- row for one print job) mean
+    // the money was posted twice: keep the canonical one, prune the
+    // rest. Invoice keys are shared by a whole invoice's group rows and
+    // are never deduped.
+    {
+      final byKey = <String, List<Map<String, dynamic>>>{};
+      for (final t in kept) {
+        final key = _exactRecordKey(t);
+        if (key == null || key.startsWith('invoice:')) continue;
+        final kind = (t['kind'] as String?) ?? '';
+        if (kind == 'opening' || kind == 'udhar_pay') continue;
+        byKey.putIfAbsent(key, () => []).add(t);
+      }
+      for (final rows in byKey.values) {
+        if (rows.length < 2) continue;
+        int canon(Map<String, dynamic> r) {
+          final ref = (r['ref'] as String?) ?? '';
+          if (ref.startsWith('PRT-') ||
+              ref.startsWith('PKG-') ||
+              ref.startsWith('SELL-') ||
+              ref.startsWith('LD-') ||
+              ref.startsWith('ET-') ||
+              ref.startsWith('EXP-') ||
+              ref.startsWith('CI-')) {
+            return 0;
+          }
+          return 1;
         }
-      } else if (kind == 'load_sell' &&
-          !ref.startsWith('RCH-') &&
-          (ref.isEmpty || recordId.isEmpty)) {
-        final rec = _findSellForTxn(t);
-        if (rec != null) {
-          if (ref.isEmpty) t['ref'] = 'SELL-${rec['id']}';
-          if (recordId.isEmpty) t['recordId'] = rec['id'];
-          stamped++;
-        }
-      } else if ((kind == 'online_send' ||
-              kind == 'online_withdraw' ||
-              kind == 'online_deposit') &&
-          (ref.isEmpty || recordId.isEmpty)) {
-        final rec = _findEtxnForTxn(t);
-        if (rec != null) {
-          if (ref.isEmpty) t['ref'] = 'ET-${rec['id']}';
-          if (recordId.isEmpty) t['recordId'] = rec['id'];
-          stamped++;
-        }
-      } else if (kind == 'expense' && (ref.isEmpty || recordId.isEmpty)) {
-        final rec = _findExpForTxn(t);
-        if (rec != null) {
-          if (ref.isEmpty) t['ref'] = 'EXP-${rec['id']}';
-          if (recordId.isEmpty) t['recordId'] = rec['id'];
-          stamped++;
+
+        rows.sort((a, b) {
+          final c = canon(a).compareTo(canon(b));
+          if (c != 0) return c;
+          return _num(a, 'ts').compareTo(_num(b, 'ts'));
+        });
+        for (final extra in rows.skip(1)) {
+          kept.remove(extra);
+          prunedIds.add(extra['id'] as String);
+          pruned++;
         }
       }
+    }
+    // Phase 2 — fuzzy adoption, one-to-one. An unlinked row may survive
+    // only by claiming an as-yet-unclaimed matching record, and only
+    // while matching records outnumber the rows already kept for that
+    // signature. A deleted buy/print whose twin was re-bought the same
+    // day therefore cannot hide behind the twin's record.
+    for (final t in deferred) {
+      final id = t['id'] as String;
+      final sig = _fuzzySignature(t);
+      if (sig == null) {
+        prunedIds.add(id);
+        pruned++;
+        continue;
+      }
+      if (_fuzzyUsed(sig, kept) < _fuzzyAvailable(sig) &&
+          _claimFuzzy(t, sig, claimed)) {
+        kept.add(t);
+        stamped++;
+        continue;
+      }
+      prunedIds.add(id);
+      pruned++;
     }
     for (final id in prunedIds) {
       await remove('moneyTxns', id);
     }
     if (prunedIds.isNotEmpty) _tombstone(prunedIds);
+
+    // --- Prune orphan records (parent gone) before any backfill, so a
+    // surviving record can never re-post deleted money. ---
+    final prunedRecords = await _pruneOrphanRecords();
 
     // --- Backfill: load buys ---
     for (final pkg in col('loadTxns').where((p) => p['kind'] == 'buy')) {
@@ -3452,6 +3994,10 @@ class ShopStore extends ChangeNotifier {
     for (final e in col('etxns')) {
       final ref = 'ET-${e['id']}';
       if (hasLedgerRef(ref)) continue;
+      // An etxn that belonged to a deleted invoice was pruned above;
+      // never re-post its money.
+      final invNo = (e['invoiceNo'] as String?) ?? '';
+      if (invNo.startsWith('INV-') && _findInvoice(invNo) == null) continue;
       if (moneyTxns.any(
         (t) =>
             ((t['kind'] as String?) ?? '').startsWith('online_') &&
@@ -3516,6 +4062,12 @@ class ShopStore extends ChangeNotifier {
       'sales',
     ).where((s) => ((s['id'] as String?) ?? '').startsWith('RCH-'))) {
       if (hasLedgerRef(x['id'] as String)) continue;
+      // An RCH sale whose invoice is gone was pruned above; never
+      // re-post its money (the old code resurrected deleted invoices).
+      final rchInvNo = (x['invoiceNo'] as String?) ?? '';
+      if (rchInvNo.startsWith('INV-') && _findInvoice(rchInvNo) == null) {
+        continue;
+      }
       final amt = _num(x, 'amount');
       final comm = _num(x, 'profit');
       final network = (x['network'] as String?) ?? '';
@@ -3620,7 +4172,7 @@ class ShopStore extends ChangeNotifier {
         continue;
       }
       if ((s['type'] as String?) == 'load') continue;
-      if (hasLedgerForRecord(s['id'] as String)) continue;
+      if (saleHasLedger(s)) continue;
       await _postLedgerForSale(s);
       backfilled++;
     }
@@ -3628,6 +4180,11 @@ class ShopStore extends ChangeNotifier {
     for (final j in col('printing')) {
       if (((j['invoiceNo'] as String?) ?? '').isNotEmpty) continue;
       if (hasLedgerRef('PRT-${j['id']}')) continue;
+      // The job's money may already be posted via its sale record's
+      // SL- row — posting a PRT- row as well would double it.
+      final jobSaleHasLedger = col('sales')
+          .any((s) => s['printJobId'] == j['id'] && saleHasLedger(s));
+      if (jobSaleHasLedger) continue;
       if (moneyTxns.any(
         (t) =>
             t['cat'] == 'printing' &&
@@ -3662,6 +4219,8 @@ class ShopStore extends ChangeNotifier {
       'backfilled': backfilled,
       'stamped': stamped,
       'droppedLegacyOpening': droppedLegacy,
+      'droppedTombstoned': droppedTombstoned,
+      'prunedRecords': prunedRecords.length,
     };
   }
 
@@ -3684,11 +4243,15 @@ class ShopStore extends ChangeNotifier {
     final data = jsonDecode(jsonText) as Map<String, dynamic>;
     if (data['profile'] is Map) {
       profile = Map<String, dynamic>.from(data['profile'] as Map);
-      _deletedIds
-        ..clear()
-        ..addAll(
-          ((profile['deletedIds'] as List?) ?? []).map((e) => e.toString()),
-        );
+      // UNION the backup's tombstones into the local set — never
+      // replace it (same stale-profile hazard as _loadFromFirestore).
+      _deletedIds.addAll(
+        ((profile['deletedIds'] as List?) ?? []).map((e) => e.toString()),
+      );
+      profile['deletedIds'] = _deletedIds.toList();
+      final backupSeq = (profile['clearSeq'] as num?)?.toInt() ?? 0;
+      if (backupSeq > _clearSeq) _clearSeq = backupSeq;
+      profile['clearSeq'] = _clearSeq;
     }
     if (data['services'] is List) {
       services = (data['services'] as List)
@@ -3710,6 +4273,8 @@ class ShopStore extends ChangeNotifier {
             .map((e) => Map<String, dynamic>.from(e as Map))
             .toList();
         // Replace local lists; push to Firestore when signed in + ready.
+        // Tombstoned rows are dropped locally AND deleted on the server
+        // — the old code pushed them back, resurrecting deleted data.
         _cols[c] = rows
             .where((row) => !_deletedIds.contains(row['id'] as String?))
             .toList();
@@ -3717,7 +4282,11 @@ class ShopStore extends ChangeNotifier {
           for (final row in rows) {
             final id = row['id'] as String? ?? newId(c);
             try {
-              await _ref(c).doc(id).set(_firestoreSafe(row));
+              if (_deletedIds.contains(id)) {
+                await _ref(c).doc(id).delete();
+              } else {
+                await _ref(c).doc(id).set(_firestoreSafe(row));
+              }
             } catch (_) {
               lastSyncFailed = true;
             }
