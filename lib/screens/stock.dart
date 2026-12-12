@@ -374,7 +374,7 @@ class _StockScreenState extends State<StockScreen> {
           FloatingActionButton.small(
             heroTag: 'in',
             onPressed: _stockIn,
-            tooltip: 'Stock-In (scan)',
+            tooltip: 'Stock-In (enter code)',
             child: const Icon(Icons.input),
           ),
           const SizedBox(height: 8),

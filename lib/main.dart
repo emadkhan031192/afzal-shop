@@ -22,8 +22,9 @@ import 'screens/stock.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // Startup safety net: a build/startup failure shows a readable error
-  // screen instead of a white/black screen. No plugin (mobile_scanner,
-  // share_plus, printing) runs before runApp.
+  // screen instead of a white/black screen. No plugin (share_plus,
+  // printing) runs before runApp. TEST BUILD: mobile_scanner is removed
+  // entirely and Firebase is never initialised at startup.
   ErrorWidget.builder = (details) => _StartupErrorApp(
     message:
         'Something went wrong while starting the app.\n\n'
@@ -50,10 +51,12 @@ Future<void> main() async {
   } catch (e) {
     runApp(_StartupErrorApp(message: 'App failed to start.\n\n$e'));
   }
-  // Best-effort Firebase init, unawaited and time-boxed inside
-  // ensureInitialized (10 s). Never throws; on failure the app simply
-  // runs fully offline and the login page offers Continue Offline.
-  unawaited(FirebaseReadiness.ensureInitialized());
+  // TEST BUILD (test/no-scanner): Firebase is NEVER initialised at
+  // startup here — no Firebase call at all before the user taps
+  // "Retry connection" on the login page. If this build opens, the crash
+  // was mobile_scanner and/or Firebase native init; if it still stops,
+  // the crash is in the Flutter engine / another plugin / the phone.
+  // (Main branch keeps the lazy background init.)
 }
 
 /// Readable fallback shown when the app cannot start at all.
@@ -307,6 +310,15 @@ class _LoginPageState extends State<LoginPage> {
               'Afzal E Services',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
+            ),
+            const Text(
+              'TEST NO-SCANNER v1.1.0-test1',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.bold,
+                color: Colors.deepOrange,
+              ),
             ),
             const Text(
               'Near NADRA, Garhi Kapoora, Kot Doulat Zai, Mardan\n03161185662',

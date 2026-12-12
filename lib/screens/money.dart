@@ -734,7 +734,7 @@ class _InvoicePageState extends State<InvoicePage> {
         children: [
           SimpleDialogOption(
             onPressed: () => Navigator.pop(ctx, {'__scan__': true}),
-            child: const Text('Scan QR / barcode'),
+            child: const Text('Enter code manually'),
           ),
           for (final p in store.col('stock').take(20))
             SimpleDialogOption(

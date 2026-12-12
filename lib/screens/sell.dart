@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../core/logic.dart';
 import '../core/money.dart';
@@ -9,26 +8,61 @@ import '../data/store.dart';
 import '../widgets/thank_you.dart';
 import 'money.dart';
 
-/// Full-screen QR / barcode scanner. Calls [onCode] once with the first
-/// code detected, then pops.
-class ScanPage extends StatelessWidget {
+/// TEST BUILD (test/no-scanner): camera scanning REMOVED to isolate the
+/// "has stopped" crash on the Vgotel Note 23. This page now takes the code
+/// typed by hand instead of using the camera. Same [onCode] callback, so
+/// Sell / Stock Count / Invoice callers are unchanged.
+class ScanPage extends StatefulWidget {
   const ScanPage({super.key, required this.onCode});
   final void Function(String code) onCode;
 
   @override
+  State<ScanPage> createState() => _ScanPageState();
+}
+
+class _ScanPageState extends State<ScanPage> {
+  final _code = TextEditingController();
+
+  @override
+  void dispose() {
+    _code.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final code = _code.text.trim();
+    if (code.isEmpty) return;
+    widget.onCode(code);
+    Navigator.pop(context);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    var handled = false;
     return Scaffold(
-      appBar: AppBar(title: const Text('Scan QR / Barcode')),
-      body: MobileScanner(
-        onDetect: (capture) {
-          if (handled) return;
-          final code = capture.barcodes.firstOrNull?.rawValue;
-          if (code == null || code.isEmpty) return;
-          handled = true;
-          onCode(code);
-          Navigator.pop(context);
-        },
+      appBar: AppBar(title: const Text('Enter code manually')),
+      body: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          children: [
+            const Text(
+              'Camera scanning is OFF in this test build. '
+              'Type the product code (e.g. AES-1001) and tap Add.',
+              style: TextStyle(color: ShopTheme.muted),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _code,
+              autofocus: true,
+              decoration: Ui.dec('Product code', hint: 'e.g. AES-1001'),
+              onSubmitted: (_) => _submit(),
+            ),
+            const SizedBox(height: 16),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton(onPressed: _submit, child: const Text('Add')),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -470,7 +504,7 @@ class _SellScreenState extends State<SellScreen> {
                 IconButton.filled(
                   onPressed: _scanToCart,
                   icon: const Icon(Icons.qr_code_scanner),
-                  tooltip: 'Scan QR / barcode',
+                  tooltip: 'Enter code manually (camera off in test build)',
                 ),
               ],
             ),
@@ -534,7 +568,9 @@ class _SellScreenState extends State<SellScreen> {
           ),
           const Divider(),
           if (_cart.isEmpty)
-            Ui.empty('Cart is empty — search, scan or add a service.')
+            Ui.empty(
+              'Cart is empty — search or add a service. (Camera scan is off in this test build.)',
+            )
           else
             ..._cart.asMap().entries.map((e) {
               final item = e.value;
