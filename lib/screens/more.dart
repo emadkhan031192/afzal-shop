@@ -24,23 +24,27 @@ class MoreHubPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final items = [
-      ('New Sale (Invoice)', Icons.receipt_long, () => const InvoicePage()),
-      ('Invoices', Icons.receipt, () => const InvoicesPage()),
-      ('Load', Icons.phone_android, () => const LoadPage()),
+      ('New Sale (Invoice)', Icons.receipt_long, (s) => InvoicePage(store: s)),
+      ('Invoices', Icons.receipt, (s) => InvoicesPage(store: s)),
+      ('Load', Icons.phone_android, (s) => LoadPage(store: s)),
       (
         'Online Accounts',
         Icons.account_balance,
-        () => const OnlineAccountsPage(),
+        (s) => OnlineAccountsPage(store: s),
       ),
-      ('Customers & Khata', Icons.people, () => const CustomersPage()),
-      ('Cash Register', Icons.point_of_sale, () => const CashPage()),
-      ('Expenses', Icons.money_off, () => const ExpensesPage()),
-      ('Vendors & Ledger', Icons.store, () => const VendorsPage()),
-      ('Printing', Icons.print, () => const PrintingPage()),
-      ('Mobile Recharge', Icons.phone_android, () => const RechargePage()),
-      ('Online Transactions', Icons.account_balance, () => const OnlinePage()),
-      ('Reports', Icons.bar_chart, () => const ReportsPage()),
-      ('Settings & Backup', Icons.settings, () => const SettingsPage()),
+      ('Customers & Khata', Icons.people, (s) => CustomersPage(store: s)),
+      ('Cash Register', Icons.point_of_sale, (s) => CashPage(store: s)),
+      ('Expenses', Icons.money_off, (s) => ExpensesPage(store: s)),
+      ('Vendors & Ledger', Icons.store, (s) => VendorsPage(store: s)),
+      ('Printing', Icons.print, (s) => PrintingPage(store: s)),
+      ('Mobile Recharge', Icons.phone_android, (s) => RechargePage(store: s)),
+      (
+        'Online Transactions',
+        Icons.account_balance,
+        (s) => OnlinePage(store: s),
+      ),
+      ('Reports', Icons.bar_chart, (s) => ReportsPage(store: s)),
+      ('Settings & Backup', Icons.settings, (s) => SettingsPage(store: s)),
     ];
     return Scaffold(
       appBar: AppBar(title: const Text('More')),
@@ -52,10 +56,7 @@ class MoreHubPage extends StatelessWidget {
             leading: Icon(icon),
             title: Text(title),
             trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => page()),
-            ),
+            onTap: () => pushStorePage(context, store, page(store)),
           );
         },
       ),
@@ -63,15 +64,20 @@ class MoreHubPage extends StatelessWidget {
   }
 }
 
-/// Base for More pages: rebuilds when the store changes.
+/// Base for More pages: rebuilds when the store changes, and installs a
+/// [StoreScope] so descendants that read the store from the scope (e.g.
+/// LinkCustomerField inside PrintingPage) work even when the page was
+/// pushed above the shell's scope.
 class StorePage extends StatelessWidget {
   const StorePage({super.key, required this.store, required this.child});
   final ShopStore store;
   final Widget child;
 
   @override
-  Widget build(BuildContext context) =>
-      ListenableBuilder(listenable: store, builder: (_, _) => child);
+  Widget build(BuildContext context) => StoreScope(
+    store: store,
+    child: ListenableBuilder(listenable: store, builder: (_, _) => child),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -79,11 +85,16 @@ class StorePage extends StatelessWidget {
 // ---------------------------------------------------------------------------
 
 class CustomersPage extends StatelessWidget {
-  const CustomersPage({super.key});
+  const CustomersPage({super.key, this.store});
+
+  /// Explicit store — pushed above the shell's StoreScope, so the store
+  /// must travel with the page. Null falls back to the nearest scope (or
+  /// the last installed store).
+  final ShopStore? store;
 
   @override
   Widget build(BuildContext context) {
-    final store = _store(context);
+    final store = this.store ?? _store(context);
     return StorePage(
       store: store,
       child: Scaffold(
@@ -259,11 +270,12 @@ class CustomersPage extends StatelessWidget {
               child: FilledButton.icon(
                 onPressed: () {
                   Navigator.pop(ctx);
-                  Navigator.push(
+                  pushStorePage(
                     context,
-                    MaterialPageRoute(
-                      builder: (_) =>
-                          CustomerProfilePage(customerId: c['id'] as String),
+                    store,
+                    CustomerProfilePage(
+                      customerId: c['id'] as String,
+                      store: store,
                     ),
                   );
                 },
@@ -357,7 +369,12 @@ class CustomersPage extends StatelessWidget {
 // ---------------------------------------------------------------------------
 
 class CashPage extends StatefulWidget {
-  const CashPage({super.key});
+  const CashPage({super.key, this.store});
+
+  /// Explicit store — pushed above the shell's StoreScope, so the store
+  /// must travel with the page. Null falls back to the nearest scope (or
+  /// the last installed store).
+  final ShopStore? store;
 
   @override
   State<CashPage> createState() => _CashPageState();
@@ -366,7 +383,7 @@ class CashPage extends StatefulWidget {
 class _CashPageState extends State<CashPage> {
   @override
   Widget build(BuildContext context) {
-    final store = _store(context);
+    final store = widget.store ?? _store(context);
     final today = Ui.todayKey();
     final closed = store
         .col('cashDays')
@@ -532,11 +549,16 @@ class _CashPageState extends State<CashPage> {
 // ---------------------------------------------------------------------------
 
 class ExpensesPage extends StatelessWidget {
-  const ExpensesPage({super.key});
+  const ExpensesPage({super.key, this.store});
+
+  /// Explicit store — pushed above the shell's StoreScope, so the store
+  /// must travel with the page. Null falls back to the nearest scope (or
+  /// the last installed store).
+  final ShopStore? store;
 
   @override
   Widget build(BuildContext context) {
-    final store = _store(context);
+    final store = this.store ?? _store(context);
     return StorePage(
       store: store,
       child: Scaffold(
@@ -607,11 +629,16 @@ class ExpensesPage extends StatelessWidget {
 // ---------------------------------------------------------------------------
 
 class VendorsPage extends StatelessWidget {
-  const VendorsPage({super.key});
+  const VendorsPage({super.key, this.store});
+
+  /// Explicit store — pushed above the shell's StoreScope, so the store
+  /// must travel with the page. Null falls back to the nearest scope (or
+  /// the last installed store).
+  final ShopStore? store;
 
   @override
   Widget build(BuildContext context) {
-    final store = _store(context);
+    final store = this.store ?? _store(context);
     return StorePage(
       store: store,
       child: Scaffold(
@@ -670,7 +697,12 @@ class VendorsPage extends StatelessWidget {
 // ---------------------------------------------------------------------------
 
 class PrintingPage extends StatefulWidget {
-  const PrintingPage({super.key});
+  const PrintingPage({super.key, this.store});
+
+  /// Explicit store — pushed above the shell's StoreScope, so the store
+  /// must travel with the page. Null falls back to the nearest scope (or
+  /// the last installed store).
+  final ShopStore? store;
 
   @override
   State<PrintingPage> createState() => _PrintingPageState();
@@ -682,7 +714,7 @@ class _PrintingPageState extends State<PrintingPage> {
 
   @override
   Widget build(BuildContext context) {
-    final store = _store(context);
+    final store = widget.store ?? _store(context);
     final dateKey = Ui.dateKeyOf(_date);
     final card = store.printRateCard;
     final jobs = store.rowsOn('printing', dateKey);
@@ -1205,11 +1237,16 @@ class _PrintJobDialogState extends State<_PrintJobDialog> {
 // ---------------------------------------------------------------------------
 
 class RechargePage extends StatelessWidget {
-  const RechargePage({super.key});
+  const RechargePage({super.key, this.store});
+
+  /// Explicit store — pushed above the shell's StoreScope, so the store
+  /// must travel with the page. Null falls back to the nearest scope (or
+  /// the last installed store).
+  final ShopStore? store;
 
   @override
   Widget build(BuildContext context) {
-    final store = _store(context);
+    final store = this.store ?? _store(context);
     return StorePage(
       store: store,
       child: Scaffold(
@@ -1224,10 +1261,8 @@ class RechargePage extends StatelessWidget {
                 'end-of-day sale entry.',
               ),
               trailing: const Icon(Icons.chevron_right),
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const LoadPage()),
-              ),
+              onTap: () =>
+                  pushStorePage(context, store, LoadPage(store: store)),
             ),
             const Divider(),
             const Padding(
@@ -1306,7 +1341,12 @@ class RechargePage extends StatelessWidget {
 // ---------------------------------------------------------------------------
 
 class OnlinePage extends StatefulWidget {
-  const OnlinePage({super.key});
+  const OnlinePage({super.key, this.store});
+
+  /// Explicit store — pushed above the shell's StoreScope, so the store
+  /// must travel with the page. Null falls back to the nearest scope (or
+  /// the last installed store).
+  final ShopStore? store;
 
   @override
   State<OnlinePage> createState() => _OnlinePageState();
@@ -1318,7 +1358,7 @@ class _OnlinePageState extends State<OnlinePage> {
 
   @override
   Widget build(BuildContext context) {
-    final store = _store(context);
+    final store = widget.store ?? _store(context);
     // Phase 4 rates live in money['onlineRates'] (send 10 / withdraw 20
     // per Rs 1,000 by default — same for UBL / Bank of Khyber, editable
     // here and in Settings).
@@ -1373,11 +1413,10 @@ class _OnlinePageState extends State<OnlinePage> {
                     SizedBox(
                       width: double.infinity,
                       child: FilledButton.icon(
-                        onPressed: () => Navigator.push(
+                        onPressed: () => pushStorePage(
                           context,
-                          MaterialPageRoute(
-                            builder: (_) => const OnlineAccountsPage(),
-                          ),
+                          store,
+                          OnlineAccountsPage(store: store),
                         ),
                         icon: const Icon(Icons.account_balance),
                         label: const Text('Send / Withdraw / Deposit'),
@@ -1493,7 +1532,12 @@ class _OnlinePageState extends State<OnlinePage> {
 // ---------------------------------------------------------------------------
 
 class ReportsPage extends StatefulWidget {
-  const ReportsPage({super.key});
+  const ReportsPage({super.key, this.store});
+
+  /// Explicit store — pushed above the shell's StoreScope, so the store
+  /// must travel with the page. Null falls back to the nearest scope (or
+  /// the last installed store).
+  final ShopStore? store;
 
   @override
   State<ReportsPage> createState() => _ReportsPageState();
@@ -1537,7 +1581,7 @@ class _ReportsPageState extends State<ReportsPage> {
 
   @override
   Widget build(BuildContext context) {
-    final store = _store(context);
+    final store = widget.store ?? _store(context);
     final from = _key(_from);
     final to = _key(_to);
     final rows = store.col('sales').where((s) {
@@ -1803,7 +1847,12 @@ class _ReportsPageState extends State<ReportsPage> {
 // ---------------------------------------------------------------------------
 
 class SettingsPage extends StatefulWidget {
-  const SettingsPage({super.key});
+  const SettingsPage({super.key, this.store});
+
+  /// Explicit store — pushed above the shell's StoreScope, so the store
+  /// must travel with the page. Null falls back to the nearest scope (or
+  /// the last installed store).
+  final ShopStore? store;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -1822,12 +1871,13 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final p = _store(context).profile;
+    final store = widget.store ?? _store(context);
+    final p = store.profile;
     _name = TextEditingController(text: p['name'] as String? ?? '');
     _address = TextEditingController(text: p['address'] as String? ?? '');
     _phone = TextEditingController(text: p['phone'] as String? ?? '');
     _tagline = TextEditingController(text: p['tagline'] as String? ?? '');
-    final card = _store(context).printRateCard;
+    final card = store.printRateCard;
     _bw1 = TextEditingController(text: card.bwTier1.toStringAsFixed(0));
     _bw2 = TextEditingController(text: card.bwTier2.toStringAsFixed(0));
     _c1 = TextEditingController(text: card.colourTier1.toStringAsFixed(0));
@@ -1836,398 +1886,401 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   Widget build(BuildContext context) {
-    final store = _store(context);
-    return Scaffold(
-      appBar: AppBar(title: const Text('Settings & Backup')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          const Text(
-            'Shop profile (shown on invoices & Thank You cards)',
-            style: TextStyle(fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 8),
-          TextField(controller: _name, decoration: Ui.dec('Shop name')),
-          const SizedBox(height: 8),
-          TextField(controller: _address, decoration: Ui.dec('Address')),
-          const SizedBox(height: 8),
-          TextField(
-            controller: _phone,
-            keyboardType: TextInputType.phone,
-            decoration: Ui.dec('Phone'),
-          ),
-          const SizedBox(height: 8),
-          TextField(controller: _tagline, decoration: Ui.dec('Tagline')),
-          const SizedBox(height: 12),
-          FilledButton(
-            onPressed: () async {
-              store.profile = {
-                'name': _name.text.trim(),
-                'address': _address.text.trim(),
-                'phone': _phone.text.trim(),
-                'tagline': _tagline.text.trim(),
-              };
-              await store.saveProfile();
-              if (mounted) Ui.snack(context, 'Shop profile saved.');
-            },
-            child: const Text('Save profile'),
-          ),
-          const Divider(height: 32),
-          const Text(
-            'Printing Rates — A4 (Rs per page)',
-            style: TextStyle(fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 4),
-          const Text(
-            '"Large" means a large quantity — 6+ pages — not paper size. '
-            'Changing a rate changes future bills only; old bills keep '
-            'their saved total.',
-            style: TextStyle(color: ShopTheme.muted, fontSize: 12),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _bw1,
-                  keyboardType: TextInputType.number,
-                  decoration: Ui.dec('B/W — pages 1–5'),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: TextField(
-                  controller: _bw2,
-                  keyboardType: TextInputType.number,
-                  decoration: Ui.dec('B/W — pages 6+'),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _c1,
-                  keyboardType: TextInputType.number,
-                  decoration: Ui.dec('Colour — pages 1–5'),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: TextField(
-                  controller: _c2,
-                  keyboardType: TextInputType.number,
-                  decoration: Ui.dec('Colour — pages 6+'),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Text(
-            'Example — B/W 8 pages: tiered ${rs(computePrintPrice(kind: PrintKind.bw, pages: 8, flatRate: false, rates: store.printRateCard).total)}, '
-            'flat ${rs(computePrintPrice(kind: PrintKind.bw, pages: 8, flatRate: true, rates: store.printRateCard).total)}. '
-            'WhatsApp print jobs cost at least Rs 20.',
-            style: const TextStyle(color: ShopTheme.muted, fontSize: 12),
-          ),
-          const SizedBox(height: 12),
-          FilledButton(
-            onPressed: () async {
-              final card = store.printRateCard;
-              store.printRateCard = PrintRateCard(
-                bwTier1: double.tryParse(_bw1.text) ?? card.bwTier1,
-                bwTier2: double.tryParse(_bw2.text) ?? card.bwTier2,
-                colourTier1: double.tryParse(_c1.text) ?? card.colourTier1,
-                colourTier2: double.tryParse(_c2.text) ?? card.colourTier2,
-              );
-              await store.saveProfile();
-              if (mounted) Ui.snack(context, 'Printing rates saved.');
-            },
-            child: const Text('Save printing rates'),
-          ),
-          const Divider(height: 32),
-          const Text(
-            'Default Thank You card template',
-            style: TextStyle(fontWeight: FontWeight.bold),
-          ),
-          Wrap(
-            spacing: 8,
-            children: [
-              for (final t in ['classic', 'minimal', 'gold'])
-                ChoiceChip(
-                  label: Text(t),
-                  selected: store.thankYouTemplate == t,
-                  onSelected: (_) async {
-                    store.thankYouTemplate = t;
-                    await store.saveProfile();
-                    setState(() {});
-                  },
-                ),
-            ],
-          ),
-          const Divider(height: 32),
-          const Text(
-            'Money — opening balances (set once at the start)',
-            style: TextStyle(fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 4),
-          const Text(
-            'All openings start at Rs 0 — nothing is invented. These ARE '
-            'the live balances until money moves: set the cash in the '
-            'drawer, the load each company owes you, and each online '
-            'account balance here.',
-            style: TextStyle(color: ShopTheme.muted, fontSize: 12),
-          ),
-          ListTile(
-            title: const Text('Cash in shop now'),
-            trailing: Text(
-              rs(store.cashBalance),
-              style: const TextStyle(fontWeight: FontWeight.bold),
+    final store = widget.store ?? _store(context);
+    return StoreScope(
+      store: store,
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Settings & Backup')),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            const Text(
+              'Shop profile (shown on invoices & Thank You cards)',
+              style: TextStyle(fontWeight: FontWeight.bold),
             ),
-            onTap: () async {
-              final v = await Ui.moneyPrompt(
-                context,
-                title: 'Cash in shop now',
-                initial: store.cashBalance,
-              );
-              if (v == null) return;
-              store.money['cashBalance'] = v;
-              await store.saveProfile();
-              setState(() {});
-            },
-          ),
-          ListTile(
-            title: const Text('Cash opening (carried from yesterday)'),
-            trailing: Text(
-              rs(store.cashOpening),
-              style: const TextStyle(fontWeight: FontWeight.bold),
+            const SizedBox(height: 8),
+            TextField(controller: _name, decoration: Ui.dec('Shop name')),
+            const SizedBox(height: 8),
+            TextField(controller: _address, decoration: Ui.dec('Address')),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _phone,
+              keyboardType: TextInputType.phone,
+              decoration: Ui.dec('Phone'),
             ),
-            onTap: () async {
-              final v = await Ui.moneyPrompt(
-                context,
-                title: 'Cash opening',
-                initial: store.cashOpening,
-              );
-              if (v == null) return;
-              store.money['cashOpening'] = v;
-              await store.saveProfile();
-              setState(() {});
-            },
-          ),
-          ...kLoadCompanies.map(
-            (c) => ListTile(
-              title: Text('Load balance — $c'),
+            const SizedBox(height: 8),
+            TextField(controller: _tagline, decoration: Ui.dec('Tagline')),
+            const SizedBox(height: 12),
+            FilledButton(
+              onPressed: () async {
+                store.profile = {
+                  'name': _name.text.trim(),
+                  'address': _address.text.trim(),
+                  'phone': _phone.text.trim(),
+                  'tagline': _tagline.text.trim(),
+                };
+                await store.saveProfile();
+                if (mounted) Ui.snack(context, 'Shop profile saved.');
+              },
+              child: const Text('Save profile'),
+            ),
+            const Divider(height: 32),
+            const Text(
+              'Printing Rates — A4 (Rs per page)',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              '"Large" means a large quantity — 6+ pages — not paper size. '
+              'Changing a rate changes future bills only; old bills keep '
+              'their saved total.',
+              style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _bw1,
+                    keyboardType: TextInputType.number,
+                    decoration: Ui.dec('B/W — pages 1–5'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    controller: _bw2,
+                    keyboardType: TextInputType.number,
+                    decoration: Ui.dec('B/W — pages 6+'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _c1,
+                    keyboardType: TextInputType.number,
+                    decoration: Ui.dec('Colour — pages 1–5'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    controller: _c2,
+                    keyboardType: TextInputType.number,
+                    decoration: Ui.dec('Colour — pages 6+'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Example — B/W 8 pages: tiered ${rs(computePrintPrice(kind: PrintKind.bw, pages: 8, flatRate: false, rates: store.printRateCard).total)}, '
+              'flat ${rs(computePrintPrice(kind: PrintKind.bw, pages: 8, flatRate: true, rates: store.printRateCard).total)}. '
+              'WhatsApp print jobs cost at least Rs 20.',
+              style: const TextStyle(color: ShopTheme.muted, fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            FilledButton(
+              onPressed: () async {
+                final card = store.printRateCard;
+                store.printRateCard = PrintRateCard(
+                  bwTier1: double.tryParse(_bw1.text) ?? card.bwTier1,
+                  bwTier2: double.tryParse(_bw2.text) ?? card.bwTier2,
+                  colourTier1: double.tryParse(_c1.text) ?? card.colourTier1,
+                  colourTier2: double.tryParse(_c2.text) ?? card.colourTier2,
+                );
+                await store.saveProfile();
+                if (mounted) Ui.snack(context, 'Printing rates saved.');
+              },
+              child: const Text('Save printing rates'),
+            ),
+            const Divider(height: 32),
+            const Text(
+              'Default Thank You card template',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final t in ['classic', 'minimal', 'gold'])
+                  ChoiceChip(
+                    label: Text(t),
+                    selected: store.thankYouTemplate == t,
+                    onSelected: (_) async {
+                      store.thankYouTemplate = t;
+                      await store.saveProfile();
+                      setState(() {});
+                    },
+                  ),
+              ],
+            ),
+            const Divider(height: 32),
+            const Text(
+              'Money — opening balances (set once at the start)',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'All openings start at Rs 0 — nothing is invented. These ARE '
+              'the live balances until money moves: set the cash in the '
+              'drawer, the load each company owes you, and each online '
+              'account balance here.',
+              style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+            ),
+            ListTile(
+              title: const Text('Cash in shop now'),
               trailing: Text(
-                rs(store.loadBalance(c)),
+                rs(store.cashBalance),
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
               onTap: () async {
                 final v = await Ui.moneyPrompt(
                   context,
-                  title: 'Load balance — $c',
-                  initial: store.loadBalance(c),
+                  title: 'Cash in shop now',
+                  initial: store.cashBalance,
                 );
                 if (v == null) return;
-                final balances = Map<String, dynamic>.from(
-                  (store.money['loadBalances'] as Map?) ?? {},
-                );
-                balances[c] = v;
-                store.money['loadBalances'] = balances;
+                store.money['cashBalance'] = v;
                 await store.saveProfile();
                 setState(() {});
               },
             ),
-          ),
-          ...store
-              .col('onlineAccounts')
-              .map(
-                (a) => ListTile(
-                  title: Text('Online balance — ${a['name']}'),
-                  trailing: Text(
-                    rs((a['balance'] as num?)?.toDouble() ?? 0),
-                    style: const TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                  onTap: () async {
-                    final v = await Ui.moneyPrompt(
-                      context,
-                      title: 'Online balance — ${a['name']}',
-                      initial: (a['balance'] as num?)?.toDouble() ?? 0,
-                    );
-                    if (v == null) return;
-                    await store.update('onlineAccounts', a['id'] as String, {
-                      'balance': v,
-                      'opening': v,
-                    });
-                    setState(() {});
-                  },
+            ListTile(
+              title: const Text('Cash opening (carried from yesterday)'),
+              trailing: Text(
+                rs(store.cashOpening),
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              onTap: () async {
+                final v = await Ui.moneyPrompt(
+                  context,
+                  title: 'Cash opening',
+                  initial: store.cashOpening,
+                );
+                if (v == null) return;
+                store.money['cashOpening'] = v;
+                await store.saveProfile();
+                setState(() {});
+              },
+            ),
+            ...kLoadCompanies.map(
+              (c) => ListTile(
+                title: Text('Load balance — $c'),
+                trailing: Text(
+                  rs(store.loadBalance(c)),
+                  style: const TextStyle(fontWeight: FontWeight.bold),
                 ),
-              ),
-          ListTile(
-            leading: const Icon(Icons.add),
-            title: const Text('Add another online account'),
-            onTap: () async {
-              final name = await Ui.textPrompt(
-                context,
-                title: 'Add online account',
-                label: 'Account name (e.g. Meezan Bank)',
-              );
-              if (name == null || name.isEmpty) return;
-              await store.addOnlineAccount(name);
-              setState(() {});
-            },
-          ),
-          const Divider(height: 32),
-          const Text(
-            'Money — commission packs (quick-fill only)',
-            style: TextStyle(fontWeight: FontWeight.bold),
-          ),
-          const Text(
-            'e.g. Zong 250 → deduct 230, commission 20. The manual daily '
-            'total on the Load screen stays primary — packs only fill the '
-            'form in one tap.',
-            style: TextStyle(color: ShopTheme.muted, fontSize: 12),
-          ),
-          ...((store.money['commissionPacks'] as List?) ?? []).map((p) {
-            final m = Map<String, dynamic>.from(p as Map);
-            return ListTile(
-              title: Text(
-                '${m['company']} ${m['pack']} → deduct ${m['deduct']}, '
-                'commission ${(m['pack'] as num? ?? 0) - (m['deduct'] as num? ?? 0)}',
-              ),
-              trailing: IconButton(
-                icon: const Icon(Icons.delete_outline),
-                onPressed: () async {
-                  final packs = List.of(
-                    (store.money['commissionPacks'] as List?) ?? [],
-                  )..remove(p);
-                  store.money['commissionPacks'] = packs;
+                onTap: () async {
+                  final v = await Ui.moneyPrompt(
+                    context,
+                    title: 'Load balance — $c',
+                    initial: store.loadBalance(c),
+                  );
+                  if (v == null) return;
+                  final balances = Map<String, dynamic>.from(
+                    (store.money['loadBalances'] as Map?) ?? {},
+                  );
+                  balances[c] = v;
+                  store.money['loadBalances'] = balances;
                   await store.saveProfile();
                   setState(() {});
                 },
               ),
-            );
-          }),
-          OutlinedButton.icon(
-            onPressed: () async {
-              final company = await showDialog<String>(
-                context: context,
-                builder: (ctx) => SimpleDialog(
-                  title: const Text('Company'),
-                  children: [
-                    for (final c in kLoadCompanies)
-                      SimpleDialogOption(
-                        onPressed: () => Navigator.pop(ctx, c),
-                        child: Text(c),
-                      ),
-                  ],
+            ),
+            ...store
+                .col('onlineAccounts')
+                .map(
+                  (a) => ListTile(
+                    title: Text('Online balance — ${a['name']}'),
+                    trailing: Text(
+                      rs((a['balance'] as num?)?.toDouble() ?? 0),
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    onTap: () async {
+                      final v = await Ui.moneyPrompt(
+                        context,
+                        title: 'Online balance — ${a['name']}',
+                        initial: (a['balance'] as num?)?.toDouble() ?? 0,
+                      );
+                      if (v == null) return;
+                      await store.update('onlineAccounts', a['id'] as String, {
+                        'balance': v,
+                        'opening': v,
+                      });
+                      setState(() {});
+                    },
+                  ),
+                ),
+            ListTile(
+              leading: const Icon(Icons.add),
+              title: const Text('Add another online account'),
+              onTap: () async {
+                final name = await Ui.textPrompt(
+                  context,
+                  title: 'Add online account',
+                  label: 'Account name (e.g. Meezan Bank)',
+                );
+                if (name == null || name.isEmpty) return;
+                await store.addOnlineAccount(name);
+                setState(() {});
+              },
+            ),
+            const Divider(height: 32),
+            const Text(
+              'Money — commission packs (quick-fill only)',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const Text(
+              'e.g. Zong 250 → deduct 230, commission 20. The manual daily '
+              'total on the Load screen stays primary — packs only fill the '
+              'form in one tap.',
+              style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+            ),
+            ...((store.money['commissionPacks'] as List?) ?? []).map((p) {
+              final m = Map<String, dynamic>.from(p as Map);
+              return ListTile(
+                title: Text(
+                  '${m['company']} ${m['pack']} → deduct ${m['deduct']}, '
+                  'commission ${(m['pack'] as num? ?? 0) - (m['deduct'] as num? ?? 0)}',
+                ),
+                trailing: IconButton(
+                  icon: const Icon(Icons.delete_outline),
+                  onPressed: () async {
+                    final packs = List.of(
+                      (store.money['commissionPacks'] as List?) ?? [],
+                    )..remove(p);
+                    store.money['commissionPacks'] = packs;
+                    await store.saveProfile();
+                    setState(() {});
+                  },
                 ),
               );
-              if (company == null) return;
-              final pack = await Ui.moneyPrompt(
-                context,
-                title: 'Pack amount (e.g. 250)',
-              );
-              if (pack == null) return;
-              final deduct = await Ui.moneyPrompt(
-                context,
-                title: 'Deducted per pack (e.g. 230)',
-              );
-              if (deduct == null) return;
-              final packs = List.of(
-                (store.money['commissionPacks'] as List?) ?? [],
-              )..add({'company': company, 'pack': pack, 'deduct': deduct});
-              store.money['commissionPacks'] = packs;
-              await store.saveProfile();
-              setState(() {});
-            },
-            icon: const Icon(Icons.add),
-            label: const Text('Add commission pack'),
-          ),
-          const Divider(height: 32),
-          const Text(
-            'Diagnostics — if the app stops',
-            style: TextStyle(fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            'App version 1.1.0+2 (Phase 4). If the app ever shows "has '
-            'stopped", do NOT reinstall the old files — see below.',
-            style: const TextStyle(color: ShopTheme.muted, fontSize: 12),
-          ),
-          const SizedBox(height: 8),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Last error caught by the app: '
-                    '${CrashLog.lastError ?? 'none — the app has not caught an error since it opened.'}',
+            }),
+            OutlinedButton.icon(
+              onPressed: () async {
+                final company = await showDialog<String>(
+                  context: context,
+                  builder: (ctx) => SimpleDialog(
+                    title: const Text('Company'),
+                    children: [
+                      for (final c in kLoadCompanies)
+                        SimpleDialogOption(
+                          onPressed: () => Navigator.pop(ctx, c),
+                          child: Text(c),
+                        ),
+                    ],
                   ),
-                  if (CrashLog.lastErrorAt != null)
-                    Text('At: ${CrashLog.lastErrorAt}'),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'If the app stops on launch (before the logo / Login '
-                    'ever appears), the crash happens before the app can '
-                    'record anything. In that case send back:\n'
-                    '1. The exact dialog text ("has stopped" / "keeps stopping").\n'
-                    '2. Whether the Afzal logo or Login screen ever appeared.\n'
-                    '3. Settings → Apps → Afzal E Services Shop → App info: '
-                    'version number, and Storage (app size).\n'
-                    '4. Which APK file was installed (exact name + size in MB).\n'
-                    'Install ONLY the Phase 4 arm64 APK from the CI run for '
-                    'this build — never the old 189 MB universal APK or any '
-                    '107 MB file.',
-                    style: TextStyle(fontSize: 12),
-                  ),
-                ],
-              ),
+                );
+                if (company == null) return;
+                final pack = await Ui.moneyPrompt(
+                  context,
+                  title: 'Pack amount (e.g. 250)',
+                );
+                if (pack == null) return;
+                final deduct = await Ui.moneyPrompt(
+                  context,
+                  title: 'Deducted per pack (e.g. 230)',
+                );
+                if (deduct == null) return;
+                final packs = List.of(
+                  (store.money['commissionPacks'] as List?) ?? [],
+                )..add({'company': company, 'pack': pack, 'deduct': deduct});
+                store.money['commissionPacks'] = packs;
+                await store.saveProfile();
+                setState(() {});
+              },
+              icon: const Icon(Icons.add),
+              label: const Text('Add commission pack'),
             ),
-          ),
-          const Divider(height: 32),
-          const Text('Backup', style: TextStyle(fontWeight: FontWeight.bold)),
-          const SizedBox(height: 8),
-          FilledButton.icon(
-            onPressed: () async {
-              await SharePlus.instance.share(
-                ShareParams(
-                  files: [
-                    XFile.fromData(
-                      utf8.encode(store.exportJson()),
-                      name: 'afzal-shop-backup.json',
-                      mimeType: 'application/json',
+            const Divider(height: 32),
+            const Text(
+              'Diagnostics — if the app stops',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'App version 1.1.0+2 (Phase 4). If the app ever shows "has '
+              'stopped", do NOT reinstall the old files — see below.',
+              style: const TextStyle(color: ShopTheme.muted, fontSize: 12),
+            ),
+            const SizedBox(height: 8),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Last error caught by the app: '
+                      '${CrashLog.lastError ?? 'none — the app has not caught an error since it opened.'}',
+                    ),
+                    if (CrashLog.lastErrorAt != null)
+                      Text('At: ${CrashLog.lastErrorAt}'),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'If the app stops on launch (before the logo / Login '
+                      'ever appears), the crash happens before the app can '
+                      'record anything. In that case send back:\n'
+                      '1. The exact dialog text ("has stopped" / "keeps stopping").\n'
+                      '2. Whether the Afzal logo or Login screen ever appeared.\n'
+                      '3. Settings → Apps → Afzal E Services Shop → App info: '
+                      'version number, and Storage (app size).\n'
+                      '4. Which APK file was installed (exact name + size in MB).\n'
+                      'Install ONLY the Phase 4 arm64 APK from the CI run for '
+                      'this build — never the old 189 MB universal APK or any '
+                      '107 MB file.',
+                      style: TextStyle(fontSize: 12),
                     ),
                   ],
-                  text: 'Afzal E Services Shop backup',
                 ),
-              );
-            },
-            icon: const Icon(Icons.backup),
-            label: const Text('Backup — Export JSON'),
-          ),
-          const SizedBox(height: 8),
-          OutlinedButton.icon(
-            onPressed: () async {
-              final pasted = await Ui.textPrompt(
-                context,
-                title: 'Restore backup',
-                label: 'Paste backup JSON here',
-              );
-              if (pasted == null || pasted.isEmpty) return;
-              try {
-                await store.restoreJson(pasted);
-                if (mounted) Ui.snack(context, 'Backup restored.');
-              } catch (e) {
-                if (mounted) Ui.snack(context, 'Restore failed: $e');
-              }
-            },
-            icon: const Icon(Icons.restore),
-            label: const Text('Restore — paste JSON'),
-          ),
-        ],
+              ),
+            ),
+            const Divider(height: 32),
+            const Text('Backup', style: TextStyle(fontWeight: FontWeight.bold)),
+            const SizedBox(height: 8),
+            FilledButton.icon(
+              onPressed: () async {
+                await SharePlus.instance.share(
+                  ShareParams(
+                    files: [
+                      XFile.fromData(
+                        utf8.encode(store.exportJson()),
+                        name: 'afzal-shop-backup.json',
+                        mimeType: 'application/json',
+                      ),
+                    ],
+                    text: 'Afzal E Services Shop backup',
+                  ),
+                );
+              },
+              icon: const Icon(Icons.backup),
+              label: const Text('Backup — Export JSON'),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () async {
+                final pasted = await Ui.textPrompt(
+                  context,
+                  title: 'Restore backup',
+                  label: 'Paste backup JSON here',
+                );
+                if (pasted == null || pasted.isEmpty) return;
+                try {
+                  await store.restoreJson(pasted);
+                  if (mounted) Ui.snack(context, 'Backup restored.');
+                } catch (e) {
+                  if (mounted) Ui.snack(context, 'Restore failed: $e');
+                }
+              },
+              icon: const Icon(Icons.restore),
+              label: const Text('Restore — paste JSON'),
+            ),
+          ],
+        ),
       ),
     );
   }

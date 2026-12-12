@@ -6,6 +6,7 @@ import '../core/money.dart';
 import '../core/printing_rates.dart';
 import '../core/theme.dart';
 import '../data/store.dart';
+import '../widgets/store_scope.dart';
 import '../widgets/thank_you.dart';
 import 'money.dart';
 
@@ -508,9 +509,10 @@ class _SellScreenState extends State<SellScreen> {
               children: [
                 ActionChip(
                   label: const Text('New Sale (Invoice)'),
-                  onPressed: () => Navigator.push(
+                  onPressed: () => pushStorePage(
                     context,
-                    MaterialPageRoute(builder: (_) => const InvoicePage()),
+                    widget.store,
+                    InvoicePage(store: widget.store),
                   ),
                 ),
                 ActionChip(

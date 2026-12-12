@@ -582,10 +582,8 @@ class _ShopShellState extends State<ShopShell> {
               IconButton(
                 icon: const Icon(Icons.more_horiz),
                 tooltip: 'More — Customers, Cash, Reports, Settings',
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => MoreHubPage(store: _store)),
-                ),
+                onPressed: () =>
+                    pushStorePage(context, _store, MoreHubPage(store: _store)),
               ),
               if (!widget.demo)
                 IconButton(
@@ -674,23 +672,23 @@ class _HomeScreenState extends State<HomeScreen> {
     final days = store.last7DaysRevenue();
     final maxDay = days.fold<double>(1, (m, e) => e.amount > m ? e.amount : m);
     final shortcuts = [
-      ('New Sale (Invoice)', Icons.receipt_long, () => const InvoicePage()),
-      ('Invoices', Icons.receipt, () => const InvoicesPage()),
-      ('Load', Icons.phone_android, () => const LoadPage()),
+      ('New Sale (Invoice)', Icons.receipt_long, (s) => InvoicePage(store: s)),
+      ('Invoices', Icons.receipt, (s) => InvoicesPage(store: s)),
+      ('Load', Icons.phone_android, (s) => LoadPage(store: s)),
       (
         'Online Accounts',
         Icons.account_balance,
-        () => const OnlineAccountsPage(),
+        (s) => OnlineAccountsPage(store: s),
       ),
-      ('Customers & Khata', Icons.people, () => const CustomersPage()),
-      ('Cash Register', Icons.point_of_sale, () => const CashPage()),
-      ('Expenses', Icons.money_off, () => const ExpensesPage()),
-      ('Vendors', Icons.store, () => const VendorsPage()),
-      ('Printing', Icons.print, () => const PrintingPage()),
-      ('Recharge', Icons.phone_android, () => const RechargePage()),
-      ('Online Txns', Icons.account_balance, () => const OnlinePage()),
-      ('Reports', Icons.bar_chart, () => const ReportsPage()),
-      ('Settings', Icons.settings, () => const SettingsPage()),
+      ('Customers & Khata', Icons.people, (s) => CustomersPage(store: s)),
+      ('Cash Register', Icons.point_of_sale, (s) => CashPage(store: s)),
+      ('Expenses', Icons.money_off, (s) => ExpensesPage(store: s)),
+      ('Vendors', Icons.store, (s) => VendorsPage(store: s)),
+      ('Printing', Icons.print, (s) => PrintingPage(store: s)),
+      ('Recharge', Icons.phone_android, (s) => RechargePage(store: s)),
+      ('Online Txns', Icons.account_balance, (s) => OnlinePage(store: s)),
+      ('Reports', Icons.bar_chart, (s) => ReportsPage(store: s)),
+      ('Settings', Icons.settings, (s) => SettingsPage(store: s)),
     ];
     return ListView(
       padding: const EdgeInsets.only(bottom: 24),
@@ -832,10 +830,10 @@ class _HomeScreenState extends State<HomeScreen> {
             leading: Icon(s.$2),
             title: Text(s.$1),
             trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => s.$3()),
-            ),
+            // The store travels with the page: pushed routes sit above
+            // the shell's StoreScope, so a bare `const Page()` here
+            // crashed with a null-check error (2026-12-11).
+            onTap: () => pushStorePage(context, store, s.$3(store)),
           ),
         ),
       ],
