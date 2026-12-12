@@ -122,7 +122,8 @@ class ShopStore extends ChangeNotifier {
     'name': 'Afzal E Services',
     'address': 'Near NADRA, Garhi Kapoora, Kot Doulat Zai, Mardan',
     'phone': '03161185662',
-    'tagline': 'Videography • Digital Marketing • CV Design • Printing • Easypaisa/JazzCash',
+    'tagline':
+        'Videography • Digital Marketing • CV Design • Printing • Easypaisa/JazzCash',
   };
   Map<String, dynamic> etRates = {'send': 10.0, 'withdraw': 20.0};
   Map<String, dynamic> printRates = {for (final t in kPrintTypes) t: 0.0};
@@ -205,8 +206,9 @@ class ShopStore extends ChangeNotifier {
     // them here — after load, before the UI shows — keeps old installs
     // (which predate onlineAccounts) working without a migration screen.
     for (final name in kDefaultOnlineAccounts) {
-      final exists = col('onlineAccounts')
-          .any((a) => (a['name'] as String?) == name);
+      final exists = col(
+        'onlineAccounts',
+      ).any((a) => (a['name'] as String?) == name);
       if (!exists) {
         await add('onlineAccounts', {
           'name': name,
@@ -509,10 +511,9 @@ class ShopStore extends ChangeNotifier {
   List<Map<String, dynamic>> salesOn(String date) =>
       col('sales').where((s) => s['date'] == date).toList();
 
-  List<Map<String, dynamic>> salesInMonth(String month) =>
-      col('sales')
-          .where((s) => (s['date'] as String? ?? '').startsWith(month))
-          .toList();
+  List<Map<String, dynamic>> salesInMonth(String month) => col(
+    'sales',
+  ).where((s) => (s['date'] as String? ?? '').startsWith(month)).toList();
 
   /// Today revenue = sum of amounts (turnover) of today's sales.
   double todayRevenue() => _sum(salesOn(Ui.todayKey()), 'amount');
@@ -526,10 +527,9 @@ class ShopStore extends ChangeNotifier {
   int pendingOrders() =>
       col('orders').where((o) => o['status'] != 'Completed').length;
 
-  List<Map<String, dynamic>> lowStock() =>
-      col('stock')
-          .where((p) => isLowStock((p['qty'] as num?)?.toInt() ?? 0))
-          .toList();
+  List<Map<String, dynamic>> lowStock() => col(
+    'stock',
+  ).where((p) => isLowStock((p['qty'] as num?)?.toInt() ?? 0)).toList();
 
   List<Map<String, dynamic>> deadStock() {
     final now = DateTime.now();
@@ -590,15 +590,15 @@ class ShopStore extends ChangeNotifier {
   double loadTotal() => kLoadCompanies.fold(0.0, (a, c) => a + loadBalance(c));
 
   double onlineBalance(String name) {
-    final row = col('onlineAccounts')
-        .where((a) => (a['name'] as String?) == name)
-        .firstOrNull;
+    final row = col(
+      'onlineAccounts',
+    ).where((a) => (a['name'] as String?) == name).firstOrNull;
     return (row?['balance'] as num?)?.toDouble() ?? 0;
   }
 
-  double onlineTotal() =>
-      col('onlineAccounts')
-          .fold(0.0, (a, e) => a + ((e['balance'] as num?)?.toDouble() ?? 0));
+  double onlineTotal() => col(
+    'onlineAccounts',
+  ).fold(0.0, (a, e) => a + ((e['balance'] as num?)?.toDouble() ?? 0));
 
   double totalMoneyNow() => totalMoney(
     cash: cashBalance,
@@ -654,9 +654,9 @@ class ShopStore extends ChangeNotifier {
   }
 
   Future<void> _setAccountBalance(String name, double value) async {
-    final row = col('onlineAccounts')
-        .where((a) => (a['name'] as String?) == name)
-        .firstOrNull;
+    final row = col(
+      'onlineAccounts',
+    ).where((a) => (a['name'] as String?) == name).firstOrNull;
     if (row == null) {
       await add('onlineAccounts', {
         'name': name,
@@ -1127,9 +1127,9 @@ class ShopStore extends ChangeNotifier {
   /// −amount. Returns the new balance.
   Future<double> payUdhar(String customerId, double amount) async {
     if (amount <= 0) throw ArgumentError('Amount must be > 0.');
-    final row = col('customers')
-        .where((c) => c['id'] == customerId)
-        .firstOrNull;
+    final row = col(
+      'customers',
+    ).where((c) => c['id'] == customerId).firstOrNull;
     if (row == null) throw ArgumentError('Customer not found.');
     final bal = (row['balance'] as num?)?.toDouble() ?? 0;
     final paid = amount.clamp(0, bal);
@@ -1145,9 +1145,9 @@ class ShopStore extends ChangeNotifier {
   /// One-khata customer profile: spent split by category, ONE Balance Due
   /// total, last visit, pending jobs.
   Map<String, dynamic> customerProfile(String customerId) {
-    final row = col('customers')
-        .where((c) => c['id'] == customerId)
-        .firstOrNull;
+    final row = col(
+      'customers',
+    ).where((c) => c['id'] == customerId).firstOrNull;
     if (row == null) return {};
     final name = (row['name'] as String?) ?? '';
     final phone = (row['phone'] as String?) ?? '';

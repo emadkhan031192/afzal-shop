@@ -10,6 +10,7 @@ import '../core/money.dart';
 import '../core/printing_rates.dart';
 import '../core/theme.dart';
 import '../data/store.dart';
+import '../widgets/date_filter.dart';
 import '../widgets/store_scope.dart';
 import 'money.dart';
 
@@ -668,13 +669,23 @@ class VendorsPage extends StatelessWidget {
 // Printing — editable rate card + quick sale + jobs list
 // ---------------------------------------------------------------------------
 
-class PrintingPage extends StatelessWidget {
+class PrintingPage extends StatefulWidget {
   const PrintingPage({super.key});
+
+  @override
+  State<PrintingPage> createState() => _PrintingPageState();
+}
+
+class _PrintingPageState extends State<PrintingPage> {
+  // Phase 4.1 — date filter for the daily summary + jobs list.
+  DateTime _date = DateTime.now();
 
   @override
   Widget build(BuildContext context) {
     final store = _store(context);
+    final dateKey = Ui.dateKeyOf(_date);
     final card = store.printRateCard;
+    final jobs = store.rowsOn('printing', dateKey);
     return StorePage(
       store: store,
       child: Scaffold(
@@ -682,6 +693,13 @@ class PrintingPage extends StatelessWidget {
         body: ListView(
           padding: const EdgeInsets.only(bottom: 24),
           children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+              child: DateFilterBar(
+                dateKey: dateKey,
+                onPick: (d) => setState(() => _date = d),
+              ),
+            ),
             const Padding(
               padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
               child: Text(
@@ -745,20 +763,16 @@ class PrintingPage extends StatelessWidget {
             // Phase 4 — daily printing summary: Quick (small) vs Linked.
             Builder(
               builder: (_) {
-                final split = printingDaySplit(
-                  store
-                      .col('printing')
-                      .where((j) => j['date'] == Ui.todayKey()),
-                );
+                final split = printingDaySplit(jobs);
                 return Card(
                   child: Padding(
                     padding: const EdgeInsets.all(16),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text(
-                          'Printing today',
-                          style: TextStyle(fontWeight: FontWeight.bold),
+                        Text(
+                          'Printing — ${Ui.displayDate(dateKey)}',
+                          style: const TextStyle(fontWeight: FontWeight.bold),
                         ),
                         const SizedBox(height: 4),
                         Row(
@@ -778,9 +792,11 @@ class PrintingPage extends StatelessWidget {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            const Text(
-                              'Total today',
-                              style: TextStyle(fontWeight: FontWeight.bold),
+                            Text(
+                              'Total ${Ui.displayDate(dateKey)}',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                              ),
                             ),
                             Text(
                               rs(split.smallTotal + split.linkedTotal),
@@ -803,47 +819,50 @@ class PrintingPage extends StatelessWidget {
                 style: TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
-            ...store.col('printing').map((j) {
-              final linked = (j['kind'] as String?) == 'linked';
-              final pending = (j['status'] as String?) == 'Pending';
-              final phone = (j['phone'] as String?) ?? '';
-              final amount = (j['amount'] as num?)?.toDouble() ?? 0;
-              return ListTile(
-                title: Text(j['desc'] as String? ?? ''),
-                subtitle: Text(
-                  [
-                    if ((j['source'] as String? ?? '').isNotEmpty)
-                      j['source'] as String,
-                    if ((j['breakdown'] as String? ?? '').isNotEmpty)
-                      j['breakdown'] as String,
-                    '${j['customer'] ?? ''} · ${j['date'] ?? ''}'
-                        '${linked ? ' · ${pending ? 'Pending' : 'Done'}' : ''}',
-                  ].join('\n'),
-                ),
-                isThreeLine: (j['breakdown'] as String? ?? '').isNotEmpty,
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(rs(amount)),
-                    if (linked && pending)
-                      TextButton(
-                        onPressed: () async {
-                          await store.markPrintDone(j['id'] as String);
-                          if (phone.isEmpty) return;
-                          if (!context.mounted) return;
-                          final uri = Uri.parse(
-                            waLink(phone, printReadyMessage(amount: amount)),
-                          );
-                          if (await canLaunchUrl(uri)) {
-                            await launchUrl(uri);
-                          }
-                        },
-                        child: const Text('Done + WhatsApp'),
-                      ),
-                  ],
-                ),
-              );
-            }),
+            if (jobs.isEmpty)
+              Ui.empty('No printing jobs on this date')
+            else
+              ...jobs.map((j) {
+                final linked = (j['kind'] as String?) == 'linked';
+                final pending = (j['status'] as String?) == 'Pending';
+                final phone = (j['phone'] as String?) ?? '';
+                final amount = (j['amount'] as num?)?.toDouble() ?? 0;
+                return ListTile(
+                  title: Text(j['desc'] as String? ?? ''),
+                  subtitle: Text(
+                    [
+                      if ((j['source'] as String? ?? '').isNotEmpty)
+                        j['source'] as String,
+                      if ((j['breakdown'] as String? ?? '').isNotEmpty)
+                        j['breakdown'] as String,
+                      '${j['customer'] ?? ''} · ${j['date'] ?? ''}'
+                          '${linked ? ' · ${pending ? 'Pending' : 'Done'}' : ''}',
+                    ].join('\n'),
+                  ),
+                  isThreeLine: (j['breakdown'] as String? ?? '').isNotEmpty,
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(rs(amount)),
+                      if (linked && pending)
+                        TextButton(
+                          onPressed: () async {
+                            await store.markPrintDone(j['id'] as String);
+                            if (phone.isEmpty) return;
+                            if (!context.mounted) return;
+                            final uri = Uri.parse(
+                              waLink(phone, printReadyMessage(amount: amount)),
+                            );
+                            if (await canLaunchUrl(uri)) {
+                              await launchUrl(uri);
+                            }
+                          },
+                          child: const Text('Done + WhatsApp'),
+                        ),
+                    ],
+                  ),
+                );
+              }),
           ],
         ),
         floatingActionButton: FloatingActionButton(
@@ -1294,6 +1313,9 @@ class OnlinePage extends StatefulWidget {
 }
 
 class _OnlinePageState extends State<OnlinePage> {
+  // Phase 4.1 — date filter for the transactions history.
+  DateTime _date = DateTime.now();
+
   @override
   Widget build(BuildContext context) {
     final store = _store(context);
@@ -1305,7 +1327,8 @@ class _OnlinePageState extends State<OnlinePage> {
     );
     final send = (rates['send'] as num?)?.toDouble() ?? 10;
     final withdraw = (rates['withdraw'] as num?)?.toDouble() ?? 20;
-    final txns = store.col('etxns');
+    final dateKey = Ui.dateKeyOf(_date);
+    final txns = store.rowsOn('etxns', dateKey);
     return StorePage(
       store: store,
       child: Scaffold(
@@ -1313,6 +1336,13 @@ class _OnlinePageState extends State<OnlinePage> {
         body: ListView(
           padding: const EdgeInsets.only(bottom: 24),
           children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+              child: DateFilterBar(
+                dateKey: dateKey,
+                onPick: (d) => setState(() => _date = d),
+              ),
+            ),
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(16),
@@ -1427,7 +1457,7 @@ class _OnlinePageState extends State<OnlinePage> {
             ),
             if (txns.isEmpty)
               Ui.empty(
-                'No online transactions yet — add one from Send / Withdraw / Deposit above.',
+                'No online transactions on this date — add one from Send / Withdraw / Deposit above.',
               )
             else
               ...txns.map(
@@ -1551,6 +1581,24 @@ class _ReportsPageState extends State<ReportsPage> {
                   'This Month',
                 ])
                   ActionChip(label: Text(p), onPressed: () => _preset(p)),
+                // Phase 4.1 — single-date picker: one day's report.
+                ActionChip(
+                  label: const Text('One day…'),
+                  onPressed: () async {
+                    final d = await showDatePicker(
+                      context: context,
+                      initialDate: _to,
+                      firstDate: DateTime(2024),
+                      lastDate: DateTime.now(),
+                    );
+                    if (d != null) {
+                      setState(() {
+                        _from = d;
+                        _to = d;
+                      });
+                    }
+                  },
+                ),
               ],
             ),
             const SizedBox(height: 8),
@@ -1678,8 +1726,9 @@ class _ReportsPageState extends State<ReportsPage> {
                 Expanded(
                   child: FilledButton.icon(
                     onPressed: () async {
-                      final json = const JsonEncoder.withIndent('  ')
-                          .convert(rows);
+                      final json = const JsonEncoder.withIndent(
+                        '  ',
+                      ).convert(rows);
                       await SharePlus.instance.share(
                         ShareParams(
                           files: [

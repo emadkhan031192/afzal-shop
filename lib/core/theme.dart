@@ -67,8 +67,18 @@ class Ui {
   /// '2026-12-10' → '10 Dec 2026' (the format shown by every date bar).
   static String displayDate(String ymd) {
     const months = [
-      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
     ];
     final d = dateOfKey(ymd);
     if (ymd.split('-').length != 3) return ymd;

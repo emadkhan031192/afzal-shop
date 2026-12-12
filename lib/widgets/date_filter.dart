@@ -8,11 +8,7 @@ import '../core/theme.dart';
 /// "Today" button to jump back. The screen filters its lists/summaries
 /// by the picked date — never today's data mislabelled as another date.
 class DateFilterBar extends StatelessWidget {
-  const DateFilterBar({
-    super.key,
-    required this.dateKey,
-    required this.onPick,
-  });
+  const DateFilterBar({super.key, required this.dateKey, required this.onPick});
 
   /// Selected date as 'yyyy-MM-dd'.
   final String dateKey;

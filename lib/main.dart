@@ -13,6 +13,7 @@ import 'core/theme.dart';
 import 'data/store.dart';
 import 'screens/money.dart';
 import 'screens/more.dart';
+import 'widgets/date_filter.dart';
 import 'widgets/store_scope.dart';
 import 'screens/orders.dart';
 import 'screens/sell.dart';
@@ -633,12 +634,25 @@ class _ShopShellState extends State<ShopShell> {
 // Home / Dashboard
 // ---------------------------------------------------------------------------
 
-class HomeScreen extends StatelessWidget {
+class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.store});
   final ShopStore store;
 
   @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  // Phase 4.1 — date filter for the money boxes + revenue card.
+  DateTime _date = DateTime.now();
+
+  @override
   Widget build(BuildContext context) {
+    final store = widget.store;
+    final dateKey = Ui.dateKeyOf(_date);
+    final revenueLabel = Ui.isTodayKey(dateKey)
+        ? 'Today Revenue'
+        : 'Revenue — ${Ui.displayDate(dateKey)}';
     final month = store.salesInMonth(Ui.monthKey());
     final online = month.where(
       (s) => s['type'] == 'online' || s['type'] == 'recharge',
@@ -676,6 +690,13 @@ class HomeScreen extends StatelessWidget {
       padding: const EdgeInsets.only(bottom: 24),
       children: [
         Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+          child: DateFilterBar(
+            dateKey: dateKey,
+            onPick: (d) => setState(() => _date = d),
+          ),
+        ),
+        Padding(
           padding: const EdgeInsets.all(12),
           child: GridView.count(
             crossAxisCount: 2,
@@ -683,7 +704,7 @@ class HomeScreen extends StatelessWidget {
             physics: const NeverScrollableScrollPhysics(),
             childAspectRatio: 1.6,
             children: [
-              _statCard('Today Revenue', rs(store.todayRevenue())),
+              _statCard(revenueLabel, rs(store.revenueOn(dateKey))),
               _statCard('Month Profit', rs(store.monthProfit())),
               _statCard('Pending Orders', store.pendingOrders().toString()),
               _statCard('Low Stock', store.lowStock().length.toString()),
@@ -691,7 +712,7 @@ class HomeScreen extends StatelessWidget {
           ),
         ),
         // Phase 4 — Money boxes. Tap a box for the breakdown.
-        _MoneyBoxes(store: store),
+        _MoneyBoxes(store: store, dateKey: dateKey),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
@@ -839,8 +860,12 @@ class HomeScreen extends StatelessWidget {
 /// expenses). Tap a box for the breakdown (per online account, per load
 /// company). Opening balances default to 0 and are set in Settings.
 class _MoneyBoxes extends StatelessWidget {
-  const _MoneyBoxes({required this.store});
+  const _MoneyBoxes({required this.store, required this.dateKey});
   final ShopStore store;
+
+  /// Selected date ('yyyy-MM-dd'). Cash / Load / Online are LIVE
+  /// balances; only the Profit card follows this date (Phase 4.1).
+  final String dateKey;
 
   Future<void> _breakdown(BuildContext context, String title, String body) =>
       showDialog<void>(
@@ -888,7 +913,10 @@ class _MoneyBoxes extends StatelessWidget {
     final load = store.loadTotal();
     final online = store.onlineTotal();
     final total = store.totalMoneyNow();
-    final profit = store.todayProfit();
+    final profit = store.profitOn(dateKey);
+    final profitLabel = Ui.isTodayKey(dateKey)
+        ? "Today's Profit (earned − expenses)"
+        : 'Profit — ${Ui.displayDate(dateKey)} (earned − expenses)';
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12),
       child: Column(
@@ -909,8 +937,10 @@ class _MoneyBoxes extends StatelessWidget {
                   'Cash in Shop',
                   'Cash in shop: ${rs(cash)}\n'
                       'Opening today: ${rs(store.cashOpening)}\n'
-                      'Earned today: ${rs(store.todayEarned())}\n'
-                      'Expenses today: ${rs(store.todayExpenses())}',
+                      'Earned ${Ui.displayDate(dateKey)}: '
+                      '${rs(store.earnedOn(dateKey))}\n'
+                      'Expenses ${Ui.displayDate(dateKey)}: '
+                      '${rs(store.expensesOn(dateKey))}',
                 ),
               ),
               _box(
@@ -964,7 +994,7 @@ class _MoneyBoxes extends StatelessWidget {
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text("Today's Profit (earned − expenses)"),
+                  Text(profitLabel),
                   Text(
                     rs(profit),
                     style: const TextStyle(fontWeight: FontWeight.bold),

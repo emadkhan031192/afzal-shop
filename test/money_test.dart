@@ -1,5 +1,6 @@
 import 'package:afzal_shop_app/core/money.dart';
 import 'package:afzal_shop_app/core/printing_rates.dart';
+import 'package:afzal_shop_app/core/theme.dart';
 import 'package:afzal_shop_app/data/store.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -104,21 +105,157 @@ void main() {
       );
     });
 
-    test('valid end-of-day sale (store): load -Deducted, Cash +Cash, Profit +Commission', () async {
+    test(
+      'valid end-of-day sale (store): load -Deducted, Cash +Cash, Profit +Commission',
+      () async {
+        final store = await demoStore();
+        await store.buyLoad(company: 'Zong', invested: 5000, worth: 5120);
+        final err = await store.sellLoadDay(
+          given: 2500,
+          deducted: 2300,
+          commission: 200,
+          cashReceived: 2500,
+          deductedByCompany: {'Zong': 2300},
+        );
+        expect(err, isNull);
+        expect(store.loadBalance('Zong'), 5120 - 2300);
+        expect(store.cashBalance, -5000 + 2500);
+        expect(store.todayEarned(), 200); // commission only is profit
+      },
+    );
+  });
+
+  group('Load — Sell, two-input form (Phase 4.1)', () {
+    test('Sold 2500 / Commission 200 from 5120: Deducted 2300, 2820 left', () {
+      final m = sellLoadSimpleMath(
+        sold: 2500,
+        commission: 200,
+        loadBalance: 5120,
+      );
+      expect(m.deducted, 2300);
+      expect(m.remainingLoad, 2820);
+      expect(m.cashDelta, 2500);
+      expect(m.profitDelta, 200);
+    });
+
+    test('Commission equal to Sold is allowed (Deducted 0)', () {
+      expect(validateSellLoadSimple(sold: 250, commission: 250), isNull);
+      expect(
+        sellLoadSimpleMath(
+          sold: 250,
+          commission: 250,
+          loadBalance: 5120,
+        ).deducted,
+        0,
+      );
+    });
+
+    test('Commission more than Sold is refused, one plain line', () {
+      expect(
+        validateSellLoadSimple(sold: 2500, commission: 2600),
+        'Commission cannot be more than Load Sold',
+      );
+      expect(validateSellLoadSimple(sold: 2500, commission: 200), isNull);
+    });
+
+    test('sellLoadSimple (store): load -2300, Cash +2500, Profit +200, '
+        'history keeps given/deducted/cash', () async {
       final store = await demoStore();
       await store.buyLoad(company: 'Zong', invested: 5000, worth: 5120);
-      final err = await store.sellLoadDay(
-        given: 2500,
-        deducted: 2300,
+      final err = await store.sellLoadSimple(
+        company: 'Zong',
+        sold: 2500,
         commission: 200,
-        cashReceived: 2500,
-        deductedByCompany: {'Zong': 2300},
       );
       expect(err, isNull);
-      expect(store.loadBalance('Zong'), 5120 - 2300);
+      expect(store.loadBalance('Zong'), 2820); // 5120 - 2300
       expect(store.cashBalance, -5000 + 2500);
-      expect(store.todayEarned(), 200); // commission only is profit
+      expect(store.todayEarned(), 200);
+      final txn = store.col('loadTxns').firstWhere((t) => t['kind'] == 'sell');
+      expect(txn['given'], 2500);
+      expect(txn['deducted'], 2300);
+      expect(txn['commission'], 200);
+      expect(txn['cashReceived'], 2500);
+      final summary = store.loadDaySummary(Ui.todayKey());
+      expect(summary['given'], 2500);
+      expect(summary['deducted'], 2300);
+      expect(summary['commission'], 200);
+      expect(summary['cashCollected'], 2500);
     });
+
+    test(
+      'sellLoadSimple refuses Commission > Sold and saves nothing',
+      () async {
+        final store = await demoStore();
+        await store.buyLoad(company: 'Zong', invested: 5000, worth: 5120);
+        final err = await store.sellLoadSimple(
+          company: 'Zong',
+          sold: 2500,
+          commission: 2600,
+        );
+        expect(err, 'Commission cannot be more than Load Sold');
+        expect(store.loadBalance('Zong'), 5120);
+        expect(store.cashBalance, -5000);
+        expect(store.col('sales').where((s) => s['type'] == 'load'), isEmpty);
+        expect(
+          store.col('loadTxns').where((t) => t['kind'] == 'sell'),
+          isEmpty,
+        );
+      },
+    );
+  });
+
+  group('By-date filters (Phase 4.1)', () {
+    test('date helpers: key round-trip + display format', () {
+      expect(Ui.dateKeyOf(DateTime(2026, 12, 10)), '2026-12-10');
+      expect(Ui.displayDate('2026-12-10'), '10 Dec 2026');
+      expect(Ui.displayDate('2026-01-05'), '5 Jan 2026');
+      expect(Ui.isTodayKey(Ui.todayKey()), isTrue);
+      expect(
+        Ui.isTodayKey('2026-12-10') == (Ui.todayKey() == '2026-12-10'),
+        isTrue,
+      );
+    });
+
+    test(
+      'rowsOn / revenueOn / earnedOn / profitOn return only that date',
+      () async {
+        final store = await demoStore();
+        await store.add('sales', {
+          'type': 'product',
+          'desc': 'USB Cable',
+          'amount': 1000.0,
+          'profit': 200.0,
+          'date': '2026-12-10',
+          'payment': 'Cash',
+        });
+        await store.add('sales', {
+          'type': 'product',
+          'desc': 'Mouse',
+          'amount': 500.0,
+          'profit': 100.0,
+          'date': '2026-12-09',
+          'payment': 'Cash',
+        });
+        await store.add('expenses', {
+          'desc': 'Tea',
+          'amount': 50.0,
+          'date': '2026-12-10',
+        });
+        expect(store.rowsOn('sales', '2026-12-10').length, 1);
+        expect(store.rowsOn('sales', '2026-12-10').first['desc'], 'USB Cable');
+        expect(store.rowsOn('sales', '2026-12-08'), isEmpty);
+        expect(store.revenueOn('2026-12-10'), 1000);
+        expect(store.revenueOn('2026-12-09'), 500);
+        expect(store.earnedOn('2026-12-10'), 200);
+        expect(store.profitOn('2026-12-10'), 150); // 200 earned - 50 expense
+        expect(store.profitOn('2026-12-09'), 100);
+        // Today has none of these rows — never mislabelled as today.
+        if (Ui.todayKey() != '2026-12-10' && Ui.todayKey() != '2026-12-09') {
+          expect(store.revenueOn(Ui.todayKey()), 0);
+        }
+      },
+    );
   });
 
   group('Online accounts', () {
@@ -200,63 +337,66 @@ void main() {
       expect(invoiceTotals(lines, 1130).due, 0);
     });
 
-    test('mixed invoice (store): stock + B&W 8 pages flat OFF = Rs 130, paid half -> Due', () async {
-      final store = await demoStore();
-      final productId = await store.add('stock', {
-        'name': 'USB Cable',
-        'code': 'AES-1001',
-        'category': 'Mobile Accessories',
-        'buy': 800.0,
-        'sell': 1000.0,
-        'qty': 5,
-      });
-      // B&W 8 pages, flat OFF (tiered): 5x20 + 3x10 = Rs 130.
-      final printPrice = computePrintPrice(
-        kind: PrintKind.bw,
-        pages: 8,
-        flatRate: false,
-        rates: store.printRateCard,
-      );
-      expect(printPrice.total, 130);
-      final number = await store.createInvoice(
-        lines: [
-          InvoiceLine(
-            kind: 'product',
-            name: 'USB Cable',
-            price: 1000,
-            productId: productId,
-          ),
-          const InvoiceLine(
-            kind: 'printing',
-            name: 'B/W A4 × 8 pages',
-            price: 130,
-          ),
-        ],
-        paidNow: 565, // half of 1130
-        pocket: 'Cash',
-        customer: 'Ahmed',
-        phone: '03161185662',
-      );
-      expect(number, startsWith('INV-'));
-      expect(store.col('stock').first['qty'], 4); // stock down by 1
-      expect(store.cashBalance, 565); // Cash up by Paid only
-      final customer = store
-          .col('customers')
-          .firstWhere((c) => c['name'] == 'Ahmed');
-      expect(customer['balance'], 565); // Balance Due = Total - Paid
-      expect(customer['totalSpent'], 1130);
-      final invoice = store
-          .col('invoices')
-          .firstWhere((i) => i['number'] == number);
-      expect(invoice['total'], 1130);
-      expect(invoice['due'], 565);
-      // Service / linked-print lines create Pending to-dos; the printing
-      // line on this invoice created one.
-      expect(
-        store.col('todos').where((t) => (t['done'] as bool?) != true),
-        isNotEmpty,
-      );
-    });
+    test(
+      'mixed invoice (store): stock + B&W 8 pages flat OFF = Rs 130, paid half -> Due',
+      () async {
+        final store = await demoStore();
+        final productId = await store.add('stock', {
+          'name': 'USB Cable',
+          'code': 'AES-1001',
+          'category': 'Mobile Accessories',
+          'buy': 800.0,
+          'sell': 1000.0,
+          'qty': 5,
+        });
+        // B&W 8 pages, flat OFF (tiered): 5x20 + 3x10 = Rs 130.
+        final printPrice = computePrintPrice(
+          kind: PrintKind.bw,
+          pages: 8,
+          flatRate: false,
+          rates: store.printRateCard,
+        );
+        expect(printPrice.total, 130);
+        final number = await store.createInvoice(
+          lines: [
+            InvoiceLine(
+              kind: 'product',
+              name: 'USB Cable',
+              price: 1000,
+              productId: productId,
+            ),
+            const InvoiceLine(
+              kind: 'printing',
+              name: 'B/W A4 × 8 pages',
+              price: 130,
+            ),
+          ],
+          paidNow: 565, // half of 1130
+          pocket: 'Cash',
+          customer: 'Ahmed',
+          phone: '03161185662',
+        );
+        expect(number, startsWith('INV-'));
+        expect(store.col('stock').first['qty'], 4); // stock down by 1
+        expect(store.cashBalance, 565); // Cash up by Paid only
+        final customer = store
+            .col('customers')
+            .firstWhere((c) => c['name'] == 'Ahmed');
+        expect(customer['balance'], 565); // Balance Due = Total - Paid
+        expect(customer['totalSpent'], 1130);
+        final invoice = store
+            .col('invoices')
+            .firstWhere((i) => i['number'] == number);
+        expect(invoice['total'], 1130);
+        expect(invoice['due'], 565);
+        // Service / linked-print lines create Pending to-dos; the printing
+        // line on this invoice created one.
+        expect(
+          store.col('todos').where((t) => (t['done'] as bool?) != true),
+          isNotEmpty,
+        );
+      },
+    );
 
     test('paid more than total is refused', () async {
       final store = await demoStore();

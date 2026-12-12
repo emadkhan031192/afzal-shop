@@ -7,6 +7,7 @@ import '../core/money.dart';
 import '../core/printing_rates.dart';
 import '../core/theme.dart';
 import '../data/store.dart';
+import '../widgets/date_filter.dart';
 import '../widgets/store_scope.dart';
 import '../widgets/thank_you.dart';
 import 'sell.dart' show ScanPage;
@@ -269,13 +270,9 @@ class _LoadPageState extends State<LoadPage> {
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
             ),
             const Text(
-              'Given = Deducted + Commission, and Cash Received = Given. '
-              'If the numbers do not add up, nothing is saved — fix the '
-              'numbers first.',
+              'Enter 2 numbers only. Load drops by Sold minus Commission.',
               style: TextStyle(color: ShopTheme.muted, fontSize: 12),
             ),
-            const SizedBox(height: 8),
-            _quickFill(store),
             const SizedBox(height: 8),
             DropdownButtonFormField<String>(
               initialValue: _sellCompany,
@@ -288,46 +285,37 @@ class _LoadPageState extends State<LoadPage> {
             ),
             const SizedBox(height: 8),
             TextField(
-              controller: _given,
+              controller: _sold,
               keyboardType: TextInputType.number,
-              decoration: Ui.dec('Total Load Given (Rs)'),
+              decoration: Ui.dec('Load Sold Today (Rs)'),
               onChanged: (_) => setState(() {}),
             ),
             const SizedBox(height: 8),
             TextField(
-              controller: _deducted,
+              controller: _commission,
               keyboardType: TextInputType.number,
-              decoration: Ui.dec('Load Deducted (Rs)'),
+              decoration: Ui.dec('Commission Earned (Rs)'),
               onChanged: (_) => setState(() {}),
             ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _commission,
-                    keyboardType: TextInputType.number,
-                    decoration: Ui.dec('Commission Earned (Rs)'),
-                    onChanged: (_) => setState(() {}),
-                  ),
+            if (sold > 0 || commission > 0)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  'Deducted = Sold − Commission = ${rs(sellMath.deducted)} · '
+                  '$_sellCompany load ${rs(store.loadBalance(_sellCompany))} '
+                  '− ${rs(sellMath.deducted)} = ${rs(sellMath.remainingLoad)} left · '
+                  'Cash +${rs(sold)} · Profit +${rs(commission)}',
+                  style: const TextStyle(color: ShopTheme.green),
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: TextField(
-                    controller: _cashReceived,
-                    keyboardType: TextInputType.number,
-                    decoration: Ui.dec('Cash Received (Rs)'),
-                    onChanged: (_) => setState(() {}),
-                  ),
+              ),
+            if (sellHint != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  sellHint,
+                  style: const TextStyle(color: Colors.red),
                 ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            LinkCustomerField(
-              nameCtrl: _sellCustomer,
-              phoneCtrl: _sellPhone,
-              label: 'Link this customer (big / udhar only — optional)',
-            ),
+              ),
             if (_sellError != null)
               Padding(
                 padding: const EdgeInsets.only(top: 8),
@@ -339,16 +327,10 @@ class _LoadPageState extends State<LoadPage> {
             const SizedBox(height: 8),
             FilledButton(
               onPressed: () async {
-                final err = await store.sellLoadDay(
-                  given: double.tryParse(_given.text) ?? 0,
-                  deducted: double.tryParse(_deducted.text) ?? 0,
-                  commission: double.tryParse(_commission.text) ?? 0,
-                  cashReceived: double.tryParse(_cashReceived.text) ?? 0,
-                  deductedByCompany: {
-                    _sellCompany: double.tryParse(_deducted.text) ?? 0,
-                  },
-                  customer: _sellCustomer.text.trim(),
-                  phone: _sellPhone.text.trim(),
+                final err = await store.sellLoadSimple(
+                  company: _sellCompany,
+                  sold: sold,
+                  commission: commission,
                 );
                 if (!mounted) return;
                 if (err != null) {
@@ -357,19 +339,22 @@ class _LoadPageState extends State<LoadPage> {
                 }
                 setState(() {
                   _sellError = null;
-                  _given.clear();
-                  _deducted.clear();
+                  _sold.clear();
                   _commission.clear();
-                  _cashReceived.clear();
                 });
-                Ui.snack(context, 'End-of-day load sale saved.');
+                Ui.snack(
+                  context,
+                  'End-of-day load sale saved — Deducted '
+                  '${rs(sellMath.deducted)}, Cash +${rs(sold)}, '
+                  'Profit +${rs(commission)}.',
+                );
               },
               child: const Text('Save end-of-day Load sale'),
             ),
             const Divider(height: 32),
-            const Text(
-              'End-of-day Load Summary — today',
-              style: TextStyle(fontWeight: FontWeight.bold),
+            Text(
+              'End-of-day Load Summary — ${Ui.displayDate(dateKey)}',
+              style: const TextStyle(fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 4),
             ...[
@@ -392,70 +377,38 @@ class _LoadPageState extends State<LoadPage> {
               'Load history',
               style: TextStyle(fontWeight: FontWeight.bold),
             ),
-            ...store
-                .col('loadTxns')
-                .reversed
-                .take(20)
-                .map(
-                  (t) => ListTile(
-                    leading: Icon(
-                      t['kind'] == 'buy'
-                          ? Icons.add_circle
-                          : Icons.remove_circle,
-                      color: t['kind'] == 'buy'
-                          ? ShopTheme.green
-                          : ShopTheme.orange,
-                    ),
-                    title: Text(
-                      '${t['kind'] == 'buy' ? 'Buy' : 'Sell'} — ${t['company'] ?? ''}',
-                    ),
-                    subtitle: Text('${t['date'] ?? ''}'),
-                    trailing: Text(
-                      rs(
-                        ((t['kind'] == 'buy' ? t['worth'] : t['given']) as num?)
-                                ?.toDouble() ??
-                            0,
+            if (history.isEmpty)
+              Ui.empty('No load records on this date')
+            else
+              ...history
+                  .take(20)
+                  .map(
+                    (t) => ListTile(
+                      leading: Icon(
+                        t['kind'] == 'buy'
+                            ? Icons.add_circle
+                            : Icons.remove_circle,
+                        color: t['kind'] == 'buy'
+                            ? ShopTheme.green
+                            : ShopTheme.orange,
+                      ),
+                      title: Text(
+                        '${t['kind'] == 'buy' ? 'Buy' : 'Sell'} — ${t['company'] ?? ''}',
+                      ),
+                      subtitle: Text('${t['date'] ?? ''}'),
+                      trailing: Text(
+                        rs(
+                          ((t['kind'] == 'buy' ? t['worth'] : t['given'])
+                                      as num?)
+                                  ?.toDouble() ??
+                              0,
+                        ),
                       ),
                     ),
                   ),
-                ),
           ],
         ),
       ),
-    );
-  }
-
-  /// Quick-fill from the commission-pack list in Settings (e.g. Zong 250
-  /// → deduct 230, commission 20). Manual daily total stays primary.
-  Widget _quickFill(ShopStore store) {
-    final packs = (store.money['commissionPacks'] as List?) ?? [];
-    if (packs.isEmpty) {
-      return const Text(
-        'Tip: set commission packs in Settings → Money (e.g. Zong 250 → '
-        'deduct 230, commission 20) for one-tap fill.',
-        style: TextStyle(color: ShopTheme.muted, fontSize: 12),
-      );
-    }
-    return Wrap(
-      spacing: 8,
-      children: [
-        for (final p in packs)
-          ActionChip(
-            label: Text('${p['company']} ${p['pack']} → deduct ${p['deduct']}'),
-            onPressed: () {
-              final pack = (p['pack'] as num?)?.toDouble() ?? 0;
-              final deduct = (p['deduct'] as num?)?.toDouble() ?? 0;
-              final count = 10; // quick-fill assumes 10 packs; edit below
-              setState(() {
-                _sellCompany = (p['company'] as String?) ?? _sellCompany;
-                _given.text = (pack * count).toStringAsFixed(0);
-                _deducted.text = (deduct * count).toStringAsFixed(0);
-                _commission.text = ((pack - deduct) * count).toStringAsFixed(0);
-                _cashReceived.text = (pack * count).toStringAsFixed(0);
-              });
-            },
-          ),
-      ],
     );
   }
 }
@@ -1005,142 +958,168 @@ class _InvoicePageState extends State<InvoicePage> {
       listenable: store,
       builder: (_, _) => Scaffold(
         appBar: AppBar(title: const Text('New Sale — Invoice')),
-        body: ListView(
-          padding: const EdgeInsets.all(16),
+        // Phase 4.1 — the total + Save bar is STICKY at the bottom, so it
+        // is visible without scrolling past the whole form.
+        body: Column(
           children: [
-            Text(
-              'Next invoice: ${store.nextInvoiceNumberForToday()}',
-              style: const TextStyle(color: ShopTheme.muted),
-            ),
-            const SizedBox(height: 8),
-            const Text(
-              'Walk-in or link a customer',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 8),
-            LinkCustomerField(nameCtrl: _customer, phoneCtrl: _phone),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _address,
-              decoration: Ui.dec('Customer address (optional)'),
-            ),
-            const Divider(height: 32),
-            const Text(
-              'Lines — stock, printing and service in ONE invoice',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            const Text(
-              'Load and Online are NOT invoice lines — use the Load and '
-              'Online Accounts screens for those.',
-              style: TextStyle(color: ShopTheme.muted, fontSize: 12),
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              children: [
-                ActionChip(
-                  label: const Text('Stock (scan / pick)'),
-                  onPressed: _addStockLine,
-                ),
-                ActionChip(
-                  label: const Text('Printing'),
-                  onPressed: _addPrintingLine,
-                ),
-                ActionChip(
-                  label: const Text('Service'),
-                  onPressed: _addServiceLine,
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            if (_lines.isEmpty)
-              Ui.empty('No lines yet — add stock, printing or a service.')
-            else
-              ..._lines.asMap().entries.map(
-                (e) => ListTile(
-                  title: Text(e.value.name),
-                  subtitle: Text(
-                    '${e.value.kind} · ${rs(e.value.price)} × ${e.value.qty}',
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  Text(
+                    'Next invoice: ${store.nextInvoiceNumberForToday()}',
+                    style: const TextStyle(color: ShopTheme.muted),
                   ),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Walk-in or link a customer',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 8),
+                  LinkCustomerField(nameCtrl: _customer, phoneCtrl: _phone),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _address,
+                    decoration: Ui.dec('Customer address (optional)'),
+                  ),
+                  const Divider(height: 32),
+                  const Text(
+                    'Lines — stock, printing and service in ONE invoice',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  const Text(
+                    'Load and Online are NOT invoice lines — use the Load and '
+                    'Online Accounts screens for those.',
+                    style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
                     children: [
-                      Text(
-                        rs(e.value.total),
-                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ActionChip(
+                        label: const Text('Stock (scan / pick)'),
+                        onPressed: _addStockLine,
                       ),
-                      IconButton(
-                        icon: const Icon(Icons.remove_circle_outline),
-                        onPressed: () => setState(() => _lines.removeAt(e.key)),
+                      ActionChip(
+                        label: const Text('Printing'),
+                        onPressed: _addPrintingLine,
+                      ),
+                      ActionChip(
+                        label: const Text('Service'),
+                        onPressed: _addServiceLine,
                       ),
                     ],
                   ),
-                ),
-              ),
-            const Divider(),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text('Subtotal / Total'),
-                Text(
-                  rs(_total),
-                  style: const TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.bold,
+                  const SizedBox(height: 8),
+                  if (_lines.isEmpty)
+                    Ui.empty('No lines yet — add stock, printing or a service.')
+                  else
+                    ..._lines.asMap().entries.map(
+                      (e) => ListTile(
+                        title: Text(e.value.name),
+                        subtitle: Text(
+                          '${e.value.kind} · ${rs(e.value.price)} × ${e.value.qty}',
+                        ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              rs(e.value.total),
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.remove_circle_outline),
+                              onPressed: () =>
+                                  setState(() => _lines.removeAt(e.key)),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  const Divider(),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<String>(
+                    initialValue: _pocket,
+                    decoration: Ui.dec('Payment pocket'),
+                    items: [
+                      for (final p in kMoneyPockets)
+                        DropdownMenuItem(value: p, child: Text(p)),
+                    ],
+                    onChanged: (v) => setState(() => _pocket = v ?? 'Cash'),
                   ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            DropdownButtonFormField<String>(
-              initialValue: _pocket,
-              decoration: Ui.dec('Payment pocket'),
-              items: [
-                for (final p in kMoneyPockets)
-                  DropdownMenuItem(value: p, child: Text(p)),
-              ],
-              onChanged: (v) => setState(() => _pocket = v ?? 'Cash'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _paid,
-              keyboardType: const TextInputType.numberWithOptions(
-                decimal: true,
-              ),
-              decoration: Ui.dec(
-                'Paid now (Rs)',
-                hint: _pocket == 'Udhar'
-                    ? 'Udhar — leave 0'
-                    : 'Amount paid now',
-              ),
-              onChanged: (_) => setState(() {}),
-            ),
-            const SizedBox(height: 8),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text('Balance Due (Total − Paid)'),
-                Text(
-                  rs(_due),
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: _due > 0 ? ShopTheme.orange : ShopTheme.green,
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _paid,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: Ui.dec(
+                      'Paid now (Rs)',
+                      hint: _pocket == 'Udhar'
+                          ? 'Udhar — leave 0'
+                          : 'Amount paid now',
+                    ),
+                    onChanged: (_) => setState(() {}),
                   ),
-                ),
-              ],
-            ),
-            if (_error != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text(_error!, style: const TextStyle(color: Colors.red)),
+                ],
               ),
-            const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                onPressed: _save,
-                icon: const Icon(Icons.receipt_long),
-                label: const Text('Save Invoice'),
+            ),
+            Container(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+              decoration: BoxDecoration(
+                color: Theme.of(context).cardColor,
+                border: Border(top: BorderSide(color: Colors.grey.shade300)),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('Total'),
+                      Text(
+                        rs(_total),
+                        style: const TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('Balance Due (Total − Paid)'),
+                      Text(
+                        rs(_due),
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: _due > 0 ? ShopTheme.orange : ShopTheme.green,
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (_error != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        _error!,
+                        style: const TextStyle(color: Colors.red),
+                      ),
+                    ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: _save,
+                      icon: const Icon(Icons.receipt_long),
+                      label: const Text('Save Invoice'),
+                    ),
+                  ),
+                ],
               ),
             ),
           ],
@@ -1163,6 +1142,8 @@ class InvoicesPage extends StatefulWidget {
 
 class _InvoicesPageState extends State<InvoicesPage> {
   final _q = TextEditingController();
+  // Phase 4.1 — date filter (default today).
+  DateTime _date = DateTime.now();
 
   @override
   void dispose() {
@@ -1174,8 +1155,10 @@ class _InvoicesPageState extends State<InvoicesPage> {
   Widget build(BuildContext context) {
     final store = _store(context);
     final q = _q.text.toLowerCase();
+    final dateKey = Ui.dateKeyOf(_date);
     final rows =
         store.col('invoices').where((i) {
+          if ((i['date'] as String?) != dateKey) return false;
           if (q.isEmpty) return true;
           return ((i['number'] as String?) ?? '').toLowerCase().contains(q) ||
               ((i['customer'] as String?) ?? '').toLowerCase().contains(q) ||
@@ -1190,6 +1173,13 @@ class _InvoicesPageState extends State<InvoicesPage> {
         body: Column(
           children: [
             Padding(
+              padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+              child: DateFilterBar(
+                dateKey: dateKey,
+                onPick: (d) => setState(() => _date = d),
+              ),
+            ),
+            Padding(
               padding: const EdgeInsets.all(12),
               child: TextField(
                 controller: _q,
@@ -1202,7 +1192,11 @@ class _InvoicesPageState extends State<InvoicesPage> {
             ),
             Expanded(
               child: rows.isEmpty
-                  ? Ui.empty('No invoices yet — use New Sale (Invoice).')
+                  ? Ui.empty(
+                      q.isEmpty
+                          ? 'No invoices on this date'
+                          : 'No invoices match this search on this date.',
+                    )
                   : ListView.builder(
                       itemCount: rows.length,
                       itemBuilder: (ctx, i) {

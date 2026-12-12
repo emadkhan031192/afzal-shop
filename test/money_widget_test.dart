@@ -18,7 +18,7 @@ void main() {
     home: StoreScope(store: store, child: child),
   );
 
-  testWidgets('LoadPage renders Buy Load + end-of-day Sell Load', (
+  testWidgets('LoadPage renders Buy Load + two-input Sell Load', (
     tester,
   ) async {
     final store = await demoStore();
@@ -27,6 +27,20 @@ void main() {
     expect(find.text('Buy Load'), findsWidgets); // title + button
     expect(find.text('Sell Load — end of day, ONE entry'), findsOneWidget);
     expect(find.text('Zong'), findsWidgets);
+    expect(find.textContaining('Showing: Today'), findsOneWidget);
+    // Phase 4.1 — only two inputs; the old fields are gone. The Sell
+    // Load fields sit below the fold, so scroll them into view first.
+    await tester.scrollUntilVisible(
+      find.text('Load Sold Today (Rs)'),
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pump();
+    expect(find.text('Load Sold Today (Rs)'), findsOneWidget);
+    expect(find.text('Commission Earned (Rs)'), findsOneWidget);
+    expect(find.text('Load Deducted (Rs)'), findsNothing);
+    expect(find.text('Total Load Given (Rs)'), findsNothing);
+    expect(find.text('Cash Received (Rs)'), findsNothing);
   });
 
   testWidgets('OnlineAccountsPage renders the four accounts', (tester) async {
@@ -48,22 +62,21 @@ void main() {
     await tester.pump();
     expect(find.text('New Sale — Invoice'), findsOneWidget);
     expect(find.textContaining('Next invoice: INV-'), findsOneWidget);
-    await tester.scrollUntilVisible(
-      find.text('Save Invoice'),
-      300,
-      scrollable: find.byType(Scrollable).first,
-    );
-    await tester.pump();
+    // Phase 4.1 — Total + Save are in the sticky bottom bar: visible
+    // without scrolling.
     expect(find.text('Save Invoice'), findsOneWidget);
+    expect(find.text('Total'), findsOneWidget);
+    expect(find.text('Balance Due (Total − Paid)'), findsOneWidget);
   });
 
-  testWidgets('InvoicesPage renders empty state + New Sale button', (
+  testWidgets('InvoicesPage renders date bar + empty state for today', (
     tester,
   ) async {
     final store = await demoStore();
     await tester.pumpWidget(wrap(store, const InvoicesPage()));
     await tester.pump();
     expect(find.text('Invoices'), findsOneWidget);
-    expect(find.textContaining('No invoices yet'), findsOneWidget);
+    expect(find.textContaining('Showing: Today'), findsOneWidget);
+    expect(find.text('No invoices on this date'), findsOneWidget);
   });
 }
