@@ -123,7 +123,25 @@ was changed. Old bills keep their saved totals.
   Scrollable — documented in the tests).
 - MainActivity.kt present; minSdk 24, targetSdk 36; Firebase Android
   wiring untouched (GOOGLE_SERVICES_JSON secret; CI writes it).
-- CI: TBD (run number + status below).
+- CI: **run 49066687096 — SUCCESS** (2026-12-13, Flutter 3.47.7):
+  https://github.com/emadkhan031192/afzal-shop/actions/runs/49066687096
+  — format ✓, analyze ✓, tests ✓, split-per-ABI debug + release
+  builds ✓, all artifacts uploaded. (Only annotations: Node.js 20 /
+  setup-java v4 deprecation warnings — not failures.)
+- Commit: **9381020** on `main`
+  (https://github.com/emadkhan031192/afzal-shop, public).
+- APKs (same run — download from the run page above, artifacts
+  section; sizes verified by download + zip-integrity check, all
+  contain versionName 1.1.0, versionCode 8):
+  - **arm64 debug** (`afzal-shop-android-apk-arm64-v8a-debug`):
+    artifact zip 68,031,478 B (68.0 MB) / APK file 107,023,868 B
+    (107.0 MB).
+  - **universal debug** (`afzal-shop-android-apk-debug`): artifact zip
+    100,576,944 B (100.6 MB) / APK file 189,796,820 B (189.8 MB).
+  - **arm64 release** (`afzal-shop-android-apk-arm64-v8a-release`,
+    debug-signed): artifact zip 14,731,109 B (14.7 MB) / APK file
+    28,713,487 B (28.7 MB).
+  - Local verification copies: `~/workspace/apk-v16b/`.
 
 ## Still UNTESTED (state plainly)
 - **Live install/open of this build on the user's Vgotel Note 23.**
