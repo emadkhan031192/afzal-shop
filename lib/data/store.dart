@@ -2535,8 +2535,9 @@ class ShopStore extends ChangeNotifier {
     }
     // Ledger: online lines, one row each (full transfer leg).
     final onlineLines = lines.where((l) => l.kind == 'online').toList();
-    final onPaid = allocPaidFor('online');
-    var onPaidUsed = 0.0;
+    // onPaid / onPaidUsed were declared above for the cash-floor
+    // projection; reset the running share for the ledger loop.
+    onPaidUsed = 0.0;
     for (var idx = 0; idx < onlineLines.length; idx++) {
       final line = onlineLines[idx];
       final isWithdraw = line.name.toLowerCase().contains('withdraw');
