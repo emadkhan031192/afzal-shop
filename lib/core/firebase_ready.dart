@@ -32,13 +32,16 @@ import 'package:flutter/foundation.dart';
 /// user-triggered attempts are "Retry connection" / "Sign in".
 ///
 /// ---------------------------------------------------------------------------
-/// ANDROID REGISTRATION — STILL REQUIRED FOR REAL SYNC:
-/// The Android app `com.afzaleservices.shop` must be registered in the
-/// Firebase Console under project `afzal-shop-a49ad` to get a real Android
-/// appId (and a `google-services.json`). Until that is done, the web options
-/// below are only a best-effort attempt inside try/catch and OFFLINE is the
-/// reliable path. There is no way to derive a valid Android appId from the
-/// web appId — the `web:` segment is web-only by construction.
+/// ANDROID REGISTRATION — DONE 2026-12-12:
+/// The Android app `com.afzaleservices.shop` is registered in the Firebase
+/// Console under project `afzal-shop-a49ad`, and its `google-services.json`
+/// is wired into CI builds from the `GOOGLE_SERVICES_JSON` GitHub secret
+/// (see APP_FIREBASE_android_v17.md — the file itself is NEVER committed;
+/// the repo is public). `ensureInitialized` therefore tries the NATIVE
+/// Android config first (`Firebase.initializeApp()` with no options, which
+/// reads the config the google-services Gradle plugin generated from that
+/// file). Only if that fails — e.g. a local debug build without the file —
+/// does it fall back to the web options below, and only then to offline.
 /// ---------------------------------------------------------------------------
 const firebaseOptions = FirebaseOptions(
   apiKey: 'AIzaSyADel5UxuxScycBJ6ezJephQev6NSpgdhk',
@@ -46,9 +49,23 @@ const firebaseOptions = FirebaseOptions(
   projectId: 'afzal-shop-a49ad',
   storageBucket: 'afzal-shop-a49ad.firebasestorage.app',
   messagingSenderId: '707734039881',
-  // WEB appId — valid for web only, NOT for Android. See the comment above.
+  // WEB appId — valid for web only, NOT for Android. Now only the
+  // fallback for builds without google-services.json (see above).
   appId: '1:707734039881:web:86451ac01f781624897e98',
 );
+
+/// One attempt [ensureInitialized] makes, in order. Pure data so the
+/// init plan is unit-testable without touching Firebase at all.
+enum FirebaseInitAttempt { native, webOptions }
+
+/// The init plan: native Android config first (real `google-services.json`
+/// present in CI builds), web options second (local builds without the
+/// file). A missing file can never break startup — it just falls back,
+/// and sign-in stays disabled until a real init succeeds.
+List<FirebaseInitAttempt> resolveInitPlan() => const [
+  FirebaseInitAttempt.native,
+  FirebaseInitAttempt.webOptions,
+];
 
 /// Tracks whether Firebase actually initialised. Set true ONLY on success.
 class FirebaseReadiness {
@@ -73,6 +90,14 @@ class FirebaseReadiness {
   /// a second call is a no-op once initialised, and re-attempts while not
   /// ready. A 10 s timeout bounds a hung init so it can never stall the
   /// app: a timeout is treated exactly like a failure (offline mode).
+  ///
+  /// Order (see [resolveInitPlan]): native Android config first — with a
+  /// real `google-services.json` in the build, `Firebase.initializeApp()`
+  /// with no options reads the Android appId the google-services plugin
+  /// generated, Firebase connects, and sign-in is ENABLED (email /
+  /// password, live app<->web sync). Only if that fails (no file in the
+  /// build) does it fall back to the web options, and only then to
+  /// offline mode with "Continue Offline".
   static Future<void> ensureInitialized() async {
     if (_ready) return;
     if (Firebase.apps.isNotEmpty) {
@@ -80,8 +105,32 @@ class FirebaseReadiness {
       return;
     }
     try {
-      await Firebase.initializeApp(options: firebaseOptions)
-          .timeout(const Duration(seconds: 10));
+      for (final attempt in resolveInitPlan()) {
+        try {
+          if (attempt == FirebaseInitAttempt.native) {
+            // Native Android config from google-services.json.
+            await Firebase.initializeApp()
+                .timeout(const Duration(seconds: 10));
+          } else {
+            // Fallback: web options (local builds without the file).
+            await Firebase.initializeApp(options: firebaseOptions)
+                .timeout(const Duration(seconds: 10));
+          }
+          break; // Initialised — stop trying.
+        } catch (_) {
+          // A timed-out native attempt may still finish in the background
+          // and create the default app: if it did, we are ready.
+          if (Firebase.apps.isNotEmpty) break;
+          // Otherwise try the next attempt (web fallback / give up).
+        }
+      }
+      if (Firebase.apps.isEmpty) {
+        // No Firebase (offline / no config for this platform / timeout):
+        // the app still opens in offline mode; sign-in is retried from
+        // the login page.
+        _setReady(false);
+        return;
+      }
       // Offline-first: Firestore persistent cache enabled.
       FirebaseFirestore.instance.settings = const Settings(
         persistenceEnabled: true,

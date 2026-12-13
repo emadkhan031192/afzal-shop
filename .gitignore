@@ -44,5 +44,10 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 
+# Firebase Android config — NEVER commit: the repo is public.
+# CI writes android/app/google-services.json at build time from the
+# GOOGLE_SERVICES_JSON GitHub secret (see APP_FIREBASE_android_v17.md).
+android/app/google-services.json
+
 # Widget Preview related
 .widget_preview/

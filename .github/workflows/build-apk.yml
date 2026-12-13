@@ -14,6 +14,26 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      # Firebase Android config (2026-12-12): the Android app is
+      # registered in Firebase Console (project afzal-shop-a49ad). The
+      # google-services.json itself is NEVER committed — the repo is
+      # public — so CI writes it from the GOOGLE_SERVICES_JSON secret
+      # (base64) before any build step. The file is git-ignored; only its
+      # non-secret fields (project id, package name) are ever verified.
+      - name: Write google-services.json from secret
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -z "$GOOGLE_SERVICES_JSON" ]; then
+            echo "::error::GOOGLE_SERVICES_JSON secret is not set — see APP_FIREBASE_android_v17.md"
+            exit 1
+          fi
+          echo "$GOOGLE_SERVICES_JSON" | base64 -d > android/app/google-services.json
+
+      - name: Verify google-services.json (non-secret fields only)
+        run: |
+          python3 -c "import json; d=json.load(open('android/app/google-services.json')); assert d['project_info']['project_id']=='afzal-shop-a49ad', 'project_id mismatch'; assert d['client'][0]['client_info']['android_client_info']['package_name']=='com.afzaleservices.shop', 'package mismatch'; print('google-services.json OK: project afzal-shop-a49ad, package com.afzaleservices.shop')"
+
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:

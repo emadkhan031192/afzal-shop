@@ -100,6 +100,31 @@ void main() {
     });
   });
 
+  group('resolveInitPlan — Android config first, web fallback second', () {
+    test('native attempt comes before the web-options fallback', () {
+      expect(resolveInitPlan(), [
+        FirebaseInitAttempt.native,
+        FirebaseInitAttempt.webOptions,
+      ]);
+    });
+
+    test('sign-in is enabled exactly when Firebase is ready', () {
+      // With a real google-services.json in the build, the native attempt
+      // succeeds, ready becomes true, and the login page enables sign-in
+      // (email/password) — AuthGate routes a signed-in user to the shop.
+      expect(
+        resolveAuthGateTarget(firebaseReady: true, signedIn: true),
+        AuthGateTarget.shop,
+      );
+      // Without the file (or offline) ready stays false and sign-in stays
+      // disabled — the login page offers Continue Offline instead.
+      expect(
+        resolveAuthGateTarget(firebaseReady: false, signedIn: true),
+        AuthGateTarget.login,
+      );
+    });
+  });
+
   group('lazy init — Firebase-not-ready never crashes the app', () {
     test(
       'ensureInitialized never throws and stays not-ready without Firebase',

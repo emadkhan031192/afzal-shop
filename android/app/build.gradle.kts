@@ -4,6 +4,17 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// Firebase Android config: applied ONLY when
+// android/app/google-services.json exists. CI writes it from the
+// GOOGLE_SERVICES_JSON secret before the build, so release/debug CI
+// builds use the real Android Firebase app (project afzal-shop-a49ad).
+// A local debug build without the file keeps compiling and falls back
+// to the web Firebase options in lib/core/firebase_ready.dart
+// (offline-first, sign-in disabled until connected).
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 android {
     namespace = "com.afzaleservices.shop"
     compileSdk = flutter.compileSdkVersion
