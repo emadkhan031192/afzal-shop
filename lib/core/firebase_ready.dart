@@ -109,8 +109,7 @@ class FirebaseReadiness {
         try {
           if (attempt == FirebaseInitAttempt.native) {
             // Native Android config from google-services.json.
-            await Firebase.initializeApp()
-                .timeout(const Duration(seconds: 10));
+            await Firebase.initializeApp().timeout(const Duration(seconds: 10));
           } else {
             // Fallback: web options (local builds without the file).
             await Firebase.initializeApp(options: firebaseOptions)
