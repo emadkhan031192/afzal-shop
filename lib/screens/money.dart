@@ -1,4 +1,9 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -9,6 +14,7 @@ import '../data/store.dart';
 import '../widgets/date_filter.dart';
 import '../widgets/store_scope.dart';
 import '../widgets/thank_you.dart';
+import 'more.dart' show OnlinePage;
 import 'sell.dart' show ScanPage;
 
 ShopStore _store(BuildContext context) => storeOf(context);
@@ -773,6 +779,11 @@ class _InvoicePageState extends State<InvoicePage> {
   final _paid = TextEditingController();
   String _pocket = 'Cash';
   double _discount = 0;
+  // Invoice preview format: 'classic' | 'minimal' | 'professional' |
+  // 'text' | 'thermal' — same five as the web v16b invoice (Classic,
+  // Minimal, Professional, Text, Thermal). Professional is the full
+  // designed invoice and the default, matching the web's default tab.
+  String _format = 'professional';
   // "Save this customer permanently" — ticked by default; untick for a
   // one-time walk-in whose details should NOT be kept. Unticked, the
   // invoice is saved as Walk-in (no name/phone stored anywhere).
@@ -1000,6 +1011,44 @@ class _InvoicePageState extends State<InvoicePage> {
     });
   }
 
+  /// Custom line (web v16b part 4): free-text Item Name + editable Price
+  /// + editable Qty, Total = Price × Qty. It saves on the invoice, into
+  /// Sales (type 'custom', ledger group 'sales') and into the money
+  /// ledger — but it creates NO permanent service and never touches
+  /// stock. Changing the line later changes only this invoice.
+  Future<void> _addCustomLine() async {
+    final name = await Ui.textPrompt(
+      context,
+      title: 'Custom line — item name',
+      label: 'e.g. Urgent file work',
+    );
+    if (name == null || name.isEmpty) return;
+    if (!mounted) return;
+    final price = await Ui.moneyPrompt(
+      context,
+      title: 'Price — $name',
+      initial: 0,
+    );
+    if (price == null) return;
+    if (!mounted) return;
+    final qty = await Ui.moneyPrompt(
+      context,
+      title: 'Quantity — $name',
+      initial: 1,
+    );
+    if (qty == null) return;
+    setState(() {
+      _lines.add(
+        InvoiceLine(
+          kind: 'custom',
+          name: name,
+          price: price,
+          qty: qty.toInt().clamp(1, 100000),
+        ),
+      );
+    });
+  }
+
   /// Saved-customers picker: every permanent customer with name +
   /// phone + Balance Due + last payment. Tap to fill Name / Phone /
   /// Address / last payment method.
@@ -1065,6 +1114,114 @@ class _InvoicePageState extends State<InvoicePage> {
         'Afzal E Services, Near NADRA, Garhi Kapoora, Mardan — 03161185662',
       );
     return buf.toString();
+  }
+
+  /// Thermal receipt text (web v16b 'Thermal' format): 24 characters
+  /// wide, plain monospace — the same receipt shown in the Thermal
+  /// preview, saved as Thermal PDF, and sent to a thermal printer.
+  String _thermalText(String number) {
+    const w = 24;
+    final shopName = 'Afzal E Services';
+    final cust = _customer.text.trim().isEmpty
+        ? 'Walk-in'
+        : _customer.text.trim();
+    final phone = _phone.text.trim();
+    final lines = <String>[
+      shopName,
+      '=' * w,
+      'Near NADRA, Garhi Kapoora,',
+      'Mardan',
+      '03161185662',
+      Ui.todayKey(),
+      '=' * w,
+      'Inv: $number',
+      'Pay: $_pocket',
+      '-' * w,
+      'Customer: ${cust.length > 14 ? cust.substring(0, 14) : cust}',
+      if (phone.isNotEmpty)
+        'Phone: ${phone.length > w - 7 ? phone.substring(0, w - 7) : phone}',
+      '-' * w,
+      for (final l in _effectiveLines)
+        '${l.name.length > w - 2 ? l.name.substring(0, w - 2) : l.name}\n'
+            ' ${l.qty}x ${rs(l.price)}=${rs(l.total)}',
+      '-' * w,
+      if (_discount > 0) 'Sub: ${rs(_linesTotal)}\nDisc:-${rs(_discount)}',
+      'TOTAL: ${rs(_total)}',
+      if (_due > 0) 'Rem:  ${rs(_due)}',
+      '=' * w,
+      _due <= 0 && _total > 0 ? '✓ PAID' : '✗ UNPAID',
+      '=' * w,
+      'Thank you!',
+      '03161185662',
+      '=' * w,
+    ];
+    return lines.join('\n');
+  }
+
+  /// Thermal PDF: the same 24-char receipt as a narrow (80mm) PDF,
+  /// saved/shared via the system share sheet.
+  Future<Uint8List> _thermalPdfBytes(String number) async {
+    final doc = pw.Document();
+    final receiptLines = _thermalText(number).split('\n');
+    doc.addPage(
+      pw.Page(
+        pageFormat: const PdfPageFormat(
+          80 * PdfPageFormat.mm,
+          297 * PdfPageFormat.mm,
+        ),
+        margin: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+        build: (pw.Context ctx) => pw.Column(
+          crossAxisAlignment: pw.CrossAxisAlignment.start,
+          children: [
+            for (final line in receiptLines)
+              pw.Text(
+                line,
+                style: pw.TextStyle(
+                  font: pw.Font.courier(),
+                  fontSize: 10,
+                  fontWeight: line.startsWith('=') || line.startsWith('TOTAL')
+                      ? pw.FontWeight.bold
+                      : pw.FontWeight.normal,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+    return doc.save();
+  }
+
+  Future<void> _shareThermalPdf() async {
+    final number = store.nextInvoiceNumberForToday();
+    final bytes = await _thermalPdfBytes(number);
+    await Printing.sharePdf(bytes: bytes, filename: 'thermal-$number.pdf');
+  }
+
+  /// Thermal Print: sends the receipt to a paired Bluetooth thermal
+  /// printer. No Bluetooth printer plugin is wired into this build, so
+  /// there is never a paired printer to send to — the dialog says so
+  /// plainly and offers Thermal PDF instead (the working path).
+  Future<void> _thermalPrint() async {
+    final goPdf = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Thermal Print'),
+        content: const Text(
+          'No thermal printer paired — use Thermal PDF instead.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Thermal PDF'),
+          ),
+        ],
+      ),
+    );
+    if (goPdf == true) await _shareThermalPdf();
   }
 
   Future<void> _save({bool andPrint = false, bool whatsapp = false}) async {
@@ -1151,86 +1308,441 @@ class _InvoicePageState extends State<InvoicePage> {
   }
 
   /// Live invoice preview — FIRST on the phone, above the form.
-  Widget _previewCard() => Card(
-    color: ShopTheme.navy.withValues(alpha: .05),
-    child: Padding(
-      padding: const EdgeInsets.all(12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+  /// Five formats, same as web v16b: Classic, Minimal, Professional,
+  /// Text, Thermal. The picker switches the preview live; Thermal adds
+  /// Thermal Print / Thermal PDF buttons.
+  Widget _previewCard() {
+    final number = store.nextInvoiceNumberForToday();
+    final cust = _customer.text.trim().isEmpty
+        ? 'Walk-in'
+        : _customer.text.trim();
+    final phone = _phone.text.trim();
+    final address = _address.text.trim();
+    final paid = _due <= 0 && _total > 0;
+    final stamp = paid ? '✓ PAID' : '✗ UNPAID';
+    final stampColor = paid ? ShopTheme.green : Colors.red;
+
+    Widget lineRows({bool numbered = false, bool showUnit = false}) {
+      if (_lines.isEmpty) {
+        return const Text(
+          'No lines yet — add stock, printing or a service below.',
+          style: TextStyle(color: ShopTheme.muted),
+        );
+      }
+      return Column(
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text(
-                'Invoice preview',
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
-              Text(
-                'Next invoice: ${store.nextInvoiceNumberForToday()}',
-                style: const TextStyle(color: ShopTheme.muted),
-              ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Text(
-            _customer.text.trim().isEmpty ? 'Walk-in' : _customer.text.trim(),
-          ),
-          const Divider(),
-          if (_lines.isEmpty)
-            const Text(
-              'No lines yet — add stock, printing or a service below.',
-              style: TextStyle(color: ShopTheme.muted),
-            )
-          else
-            ..._lines.map(
-              (l) => Row(
+          for (var i = 0; i < _lines.length; i++)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Expanded(child: Text('${l.name} × ${l.qty}')),
-                  Text(rs(l.total)),
+                  Expanded(
+                    child: Text(
+                      numbered
+                          ? '${i + 1}. ${_lines[i].name}'
+                          : '${_lines[i].name} × ${_lines[i].qty}',
+                    ),
+                  ),
+                  if (showUnit)
+                    Text(
+                      '${rs(_lines[i].price)} × ${_lines[i].qty}   ',
+                      style: const TextStyle(color: ShopTheme.muted),
+                    ),
+                  Text(
+                    rs(_lines[i].total),
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
                 ],
               ),
             ),
-          if (_discount > 0)
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Expanded(child: Text('Discount')),
-                Text('− ${rs(_discount)}'),
-              ],
-            ),
-          const Divider(),
+        ],
+      );
+    }
+
+    Widget totalsBox({bool grand = false}) => Column(
+      children: [
+        if (_discount > 0)
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Text('Invoice total'),
+              const Text('Discount'),
               Text(
-                rs(_total),
-                style: const TextStyle(fontWeight: FontWeight.bold),
+                '− ${rs(_discount)}',
+                style: const TextStyle(color: Colors.red),
               ),
             ],
           ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [const Text('Paid now'), Text(rs(_paidNow))],
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              'TOTAL',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                fontSize: grand ? 16 : 14,
+              ),
+            ),
+            Text(
+              rs(_total),
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                fontSize: grand ? 16 : 14,
+              ),
+            ),
+          ],
+        ),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [const Text('Paid now'), Text(rs(_paidNow))],
+        ),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text('Balance Due'),
+            Text(
+              rs(_due),
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                color: _due > 0 ? ShopTheme.orange : ShopTheme.green,
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+
+    Widget classicBody() => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: ShopTheme.navy,
+            borderRadius: BorderRadius.circular(6),
           ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text('Balance Due'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: const [
               Text(
-                rs(_due),
+                'Afzal E Services',
                 style: TextStyle(
+                  color: Colors.white,
                   fontWeight: FontWeight.bold,
-                  color: _due > 0 ? ShopTheme.orange : ShopTheme.green,
+                  fontSize: 16,
+                ),
+              ),
+              Text(
+                'Near NADRA, Garhi Kapoora, Mardan — 03161185662',
+                style: TextStyle(color: Colors.white70, fontSize: 11),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(cust, style: const TextStyle(fontWeight: FontWeight.bold)),
+            Text(number, style: const TextStyle(color: ShopTheme.muted)),
+          ],
+        ),
+        Text(Ui.todayKey(), style: const TextStyle(color: ShopTheme.muted)),
+        const Divider(),
+        lineRows(),
+        const Divider(),
+        totalsBox(),
+      ],
+    );
+
+    Widget minimalBody() => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text(
+              'Afzal E Services',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+            ),
+            Text(number, style: const TextStyle(fontWeight: FontWeight.bold)),
+          ],
+        ),
+        Text(
+          'Near NADRA, Garhi Kapoora, Mardan · 03161185662',
+          style: const TextStyle(color: ShopTheme.muted, fontSize: 11),
+        ),
+        Text(Ui.todayKey(), style: const TextStyle(color: ShopTheme.muted)),
+        const SizedBox(height: 8),
+        Text('Billed to: $cust'),
+        if (phone.isNotEmpty)
+          Text(phone, style: const TextStyle(color: ShopTheme.muted)),
+        const Divider(),
+        lineRows(),
+        const Divider(),
+        totalsBox(),
+      ],
+    );
+
+    Widget professionalBody() => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: ShopTheme.navy,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Afzal E Services',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 18,
+                ),
+              ),
+              const Text(
+                '📍 Near NADRA, Garhi Kapoora, Mardan',
+                style: TextStyle(color: Colors.white70, fontSize: 11),
+              ),
+              const Text(
+                '📞 03161185662  |  WhatsApp: 03161185662',
+                style: TextStyle(color: Colors.white70, fontSize: 11),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Invoice $number',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  Chip(
+                    label: Text(
+                      stamp,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 11,
+                      ),
+                    ),
+                    backgroundColor: stampColor,
+                    padding: EdgeInsets.zero,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'BILL TO',
+                    style: TextStyle(
+                      color: ShopTheme.muted,
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  Text(
+                    cust,
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  if (phone.isNotEmpty) Text(phone),
+                  if (address.isNotEmpty) Text(address),
+                ],
+              ),
+            ),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                const Text(
+                  'DATE & PAYMENT',
+                  style: TextStyle(
+                    color: ShopTheme.muted,
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                Text(
+                  _pocket,
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                Text(Ui.todayKey()),
+              ],
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+          decoration: BoxDecoration(
+            color: ShopTheme.navy.withValues(alpha: .08),
+            borderRadius: BorderRadius.circular(4),
+          ),
+          child: const Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '#  Description',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+                ),
+              ),
+              SizedBox(
+                width: 76,
+                child: Text(
+                  'Unit Price',
+                  textAlign: TextAlign.right,
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+                ),
+              ),
+              SizedBox(
+                width: 30,
+                child: Text(
+                  'Qty',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+                ),
+              ),
+              SizedBox(
+                width: 70,
+                child: Text(
+                  'Amount',
+                  textAlign: TextAlign.right,
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
                 ),
               ),
             ],
           ),
-        ],
+        ),
+        const SizedBox(height: 4),
+        lineRows(numbered: true, showUnit: true),
+        const Divider(),
+        totalsBox(grand: true),
+        const SizedBox(height: 10),
+        const Text(
+          'Thank you for choosing Afzal E Services! 🙏',
+          style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+        ),
+      ],
+    );
+
+    Widget textBody() => Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: Colors.grey.shade100,
+        borderRadius: BorderRadius.circular(6),
       ),
-    ),
-  );
+      child: SelectableText(
+        _invoiceText(number),
+        style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+      ),
+    );
+
+    Widget thermalBody() => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          alignment: Alignment.center,
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: Colors.grey.shade100,
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: SelectableText(
+            _thermalText(number),
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            textAlign: TextAlign.center,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: _thermalPrint,
+                icon: const Icon(Icons.print, size: 18),
+                label: const Text('Thermal Print'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: _shareThermalPdf,
+                icon: const Icon(Icons.picture_as_pdf, size: 18),
+                label: const Text('Thermal PDF'),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+
+    return Card(
+      color: ShopTheme.navy.withValues(alpha: .05),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text(
+                  'Invoice preview',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                DropdownButton<String>(
+                  value: _format,
+                  underline: const SizedBox.shrink(),
+                  items: const [
+                    DropdownMenuItem(value: 'classic', child: Text('Classic')),
+                    DropdownMenuItem(value: 'minimal', child: Text('Minimal')),
+                    DropdownMenuItem(
+                      value: 'professional',
+                      child: Text('Professional'),
+                    ),
+                    DropdownMenuItem(value: 'text', child: Text('Text')),
+                    DropdownMenuItem(value: 'thermal', child: Text('Thermal')),
+                  ],
+                  onChanged: (v) =>
+                      setState(() => _format = v ?? 'professional'),
+                ),
+              ],
+            ),
+            Text(
+              'Next invoice: $number',
+              style: const TextStyle(color: ShopTheme.muted),
+            ),
+            const SizedBox(height: 8),
+            switch (_format) {
+              'classic' => classicBody(),
+              'minimal' => minimalBody(),
+              'text' => textBody(),
+              'thermal' => thermalBody(),
+              _ => professionalBody(),
+            },
+          ],
+        ),
+      ),
+    );
+  }
 
   Widget _invoiceTab() => Column(
     children: [
@@ -1276,9 +1788,26 @@ class _InvoicePageState extends State<InvoicePage> {
               'Lines — stock, printing and service in ONE invoice',
               style: TextStyle(fontWeight: FontWeight.bold),
             ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () =>
+                      pushStorePage(context, store, LoadPage(store: store)),
+                  icon: const Icon(Icons.phone_android, size: 18),
+                  label: const Text('📱 Load'),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  onPressed: () =>
+                      pushStorePage(context, store, OnlinePage(store: store)),
+                  icon: const Icon(Icons.account_balance, size: 18),
+                  label: const Text('💸 Online'),
+                ),
+              ],
+            ),
             const Text(
-              'Load and Online are NOT invoice lines — use the Load and '
-              'Online Accounts screens for those.',
+              'Load and Online are recorded on their own pages.',
               style: TextStyle(color: ShopTheme.muted, fontSize: 12),
             ),
             const SizedBox(height: 8),
@@ -1297,23 +1826,84 @@ class _InvoicePageState extends State<InvoicePage> {
                   label: const Text('+ Service'),
                   onPressed: _addServiceLine,
                 ),
+                ActionChip(
+                  label: const Text('+ Custom'),
+                  onPressed: _addCustomLine,
+                ),
               ],
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Line prices are per-invoice only — changing one never '
+              'changes the Services List or Stock price.',
+              style: TextStyle(color: ShopTheme.muted, fontSize: 12),
             ),
             const SizedBox(height: 8),
             if (_lines.isEmpty)
               Ui.empty('No lines yet — add stock, printing or a service.')
             else
-              ..._lines.asMap().entries.map(
-                (e) => ListTile(
-                  title: Text(e.value.name),
-                  subtitle: Text(
-                    '${e.value.kind} · ${rs(e.value.price)} × ${e.value.qty}',
-                  ),
+              // Per-line editable price + qty (tap either to change it):
+              // changing a line's price changes ONLY this invoice, never
+              // the Services List or Stock price (the line is replaced
+              // with a new InvoiceLine carrying the edited price/qty).
+              ..._lines.asMap().entries.map((e) {
+                final line = e.value;
+                Future<void> editPrice() async {
+                  final p = await Ui.moneyPrompt(
+                    context,
+                    title: 'Price — ${line.name}',
+                    initial: line.price,
+                  );
+                  if (p == null || p == line.price) return;
+                  setState(() {
+                    _lines[e.key] = InvoiceLine(
+                      kind: line.kind,
+                      name: line.name,
+                      price: p,
+                      qty: line.qty,
+                      productId: line.productId,
+                      provider: line.provider,
+                      txnAmount: line.txnAmount,
+                    );
+                  });
+                }
+
+                Future<void> editQty() async {
+                  final q = await Ui.moneyPrompt(
+                    context,
+                    title: 'Quantity — ${line.name}',
+                    initial: line.qty.toDouble(),
+                  );
+                  if (q == null || q < 1 || q.toInt() == line.qty) return;
+                  setState(() {
+                    _lines[e.key] = InvoiceLine(
+                      kind: line.kind,
+                      name: line.name,
+                      price: line.price,
+                      qty: q.toInt(),
+                      productId: line.productId,
+                      provider: line.provider,
+                      txnAmount: line.txnAmount,
+                    );
+                  });
+                }
+
+                return ListTile(
+                  title: Text(line.name),
+                  subtitle: Text(line.kind),
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      TextButton(
+                        onPressed: editPrice,
+                        child: Text(rs(line.price)),
+                      ),
+                      TextButton(
+                        onPressed: editQty,
+                        child: Text('× ${line.qty}'),
+                      ),
                       Text(
-                        rs(e.value.total),
+                        rs(line.total),
                         style: const TextStyle(fontWeight: FontWeight.bold),
                       ),
                       IconButton(
@@ -1322,8 +1912,8 @@ class _InvoicePageState extends State<InvoicePage> {
                       ),
                     ],
                   ),
-                ),
-              ),
+                );
+              }),
             const Divider(),
             const SizedBox(height: 8),
             DropdownButtonFormField<String>(
@@ -1495,9 +2085,11 @@ const kInvoicePockets = [
   'Udhar',
 ];
 
-/// Second step of adding a print line: the rate is READ-ONLY (from the
-/// Services List), the user types qty/pages and picks Single/Duplex
-/// (recorded only, same rate). Total = price × qty, flat.
+/// Second step of adding a print line: the rate auto-fills from the
+/// Services List, the user types qty/pages and picks Single/Duplex
+/// (recorded only, same rate). Total = price × qty, flat. The line's
+/// price can still be adjusted on the invoice afterwards (per-invoice
+/// only — it never changes the Services List).
 class _PrintLineDialog extends StatefulWidget {
   const _PrintLineDialog({required this.serviceName, required this.rate});
   final String serviceName;
@@ -1531,7 +2123,7 @@ class _PrintLineDialogState extends State<_PrintLineDialog> {
           style: const TextStyle(fontWeight: FontWeight.bold),
         ),
         const Text(
-          'Price is from Services List — read-only.',
+          'Price auto-fills from Services List — adjust it on the invoice line if needed.',
           style: TextStyle(color: ShopTheme.muted, fontSize: 12),
         ),
         const SizedBox(height: 12),
@@ -1612,6 +2204,12 @@ class QuickSaleTab extends StatelessWidget {
         Icons.phone_android,
         'End-of-day load sale',
         QuickLoadFormPage(store: store),
+      ),
+      (
+        'Products',
+        Icons.inventory_2,
+        'Quick product sale',
+        QuickProductFormPage(store: store),
       ),
     ];
     return GridView.count(
@@ -1744,6 +2342,244 @@ class _QuickServiceFormPageState extends State<QuickServiceFormPage> {
                   },
             child: const Text('Save'),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Quick Sale — Products (web v16b part 2): search/scan a stock product
+/// by name or code, price auto-fills from Stock, type qty, total auto,
+/// Save. Money goes to the picked pocket + Sales (profit = sell − buy),
+/// stock quantity decreases, and the sale appears in Sales/Invoices
+/// history. No customer needed. Refuses the sale if qty exceeds stock
+/// on hand.
+class QuickProductFormPage extends StatefulWidget {
+  const QuickProductFormPage({super.key, required this.store});
+  final ShopStore store;
+
+  @override
+  State<QuickProductFormPage> createState() => _QuickProductFormPageState();
+}
+
+class _QuickProductFormPageState extends State<QuickProductFormPage> {
+  final _search = TextEditingController();
+  final _qty = TextEditingController(text: '1');
+  String? _productId;
+  String _payment = 'Cash';
+  String? _error;
+
+  ShopStore get store => widget.store;
+
+  @override
+  void dispose() {
+    _search.dispose();
+    _qty.dispose();
+    super.dispose();
+  }
+
+  Map<String, dynamic>? get _product {
+    if (_productId == null) return null;
+    return store
+        .col('stock')
+        .where((p) => (p['id'] as String?) == _productId)
+        .firstOrNull;
+  }
+
+  void _scanProduct() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ScanPage(
+          onCode: (code) {
+            final match = store
+                .col('stock')
+                .where(
+                  (p) =>
+                      (p['code'] as String?)?.toUpperCase() ==
+                          code.toUpperCase() ||
+                      (p['imei'] as String?) == code,
+                );
+            if (match.isNotEmpty) {
+              final p = match.first;
+              setState(() {
+                _productId = p['id'] as String?;
+                _search.text = p['name'] as String? ?? '';
+              });
+            } else {
+              Ui.snack(context, 'No product found for code $code');
+            }
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _save() async {
+    final p = _product;
+    if (p == null) {
+      setState(() => _error = 'Pick a product first.');
+      return;
+    }
+    final qty = int.tryParse(_qty.text) ?? 0;
+    final onHand = (p['qty'] as num?)?.toInt() ?? 0;
+    final sell = (p['sell'] as num?)?.toDouble() ?? 0;
+    final buy = (p['buy'] as num?)?.toDouble() ?? 0;
+    if (qty <= 0) {
+      setState(() => _error = 'Quantity must be at least 1.');
+      return;
+    }
+    if (qty > onHand) {
+      setState(
+        () => _error =
+            'Not enough stock — you have $onHand, you tried to sell $qty.',
+      );
+      return;
+    }
+    final total = sell * qty;
+    final tp = turnoverProfitFor(
+      kind: 'product',
+      amount: total,
+      buy: buy,
+      sell: sell,
+      qty: qty,
+    );
+    if (_payment != 'Cash' && _payment != 'Udhar') {
+      await store.addOnlineAccount(_payment);
+    }
+    await store.createSale({
+      'type': 'product',
+      'desc': p['name'],
+      'customer': '',
+      'phone': '',
+      'amount': tp.turnover,
+      'profit': tp.profit,
+      'qty': qty,
+      'payment': _payment,
+      'productId': p['id'],
+      'date': Ui.todayKey(),
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    });
+    await store.adjustStock(p['id'] as String, -qty, sold: true);
+    if (!mounted) return;
+    setState(() {
+      _error = null;
+      _qty.text = '1';
+    });
+    Ui.snack(
+      context,
+      'Product sale saved — ${rs(total)} ($_payment). Stock now ${onHand - qty}.',
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final q = _search.text.toLowerCase();
+    final matches = store.col('stock').where((p) {
+      if (q.isEmpty) return true;
+      return (p['name'] as String? ?? '').toLowerCase().contains(q) ||
+          (p['code'] as String? ?? '').toLowerCase().contains(q);
+    }).toList();
+    final p = _product;
+    final sell = (p?['sell'] as num?)?.toDouble() ?? 0;
+    final onHand = (p?['qty'] as num?)?.toInt() ?? 0;
+    final qty = int.tryParse(_qty.text) ?? 0;
+    final total = sell * qty;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Quick Sale — Products')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _search,
+                  onChanged: (_) => setState(() {}),
+                  decoration: Ui.dec(
+                    'Search product / code',
+                    hint: 'Type name or AES-1001…',
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              IconButton.filled(
+                onPressed: _scanProduct,
+                icon: const Icon(Icons.qr_code_scanner),
+                tooltip: 'Scan QR / barcode',
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (q.isNotEmpty)
+            ...matches
+                .take(5)
+                .map(
+                  (m) => ListTile(
+                    leading: const Icon(Icons.inventory_2),
+                    title: Text(m['name'] as String? ?? ''),
+                    subtitle: Text(
+                      '${rs((m['sell'] as num?)?.toDouble() ?? 0)} · Qty ${(m['qty'] as num?) ?? 0}',
+                    ),
+                    selected: _productId == m['id'],
+                    onTap: () => setState(() {
+                      _productId = m['id'] as String?;
+                      _search.text = m['name'] as String? ?? '';
+                    }),
+                  ),
+                ),
+          if (p != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              '${p['name']} — ${rs(sell)} · In stock: $onHand',
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const Text(
+              'Price auto-fills from Stock.',
+              style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _qty,
+              keyboardType: TextInputType.number,
+              decoration: Ui.dec('Quantity'),
+              onChanged: (_) => setState(() => _error = null),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'Total: ${rs(total)}',
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            ),
+            if (qty > onHand)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  'Not enough stock — you have $onHand, you tried to sell $qty.',
+                  style: const TextStyle(color: Colors.red),
+                ),
+              ),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<String>(
+              initialValue: _payment,
+              decoration: Ui.dec('Payment method'),
+              items: [
+                for (final pay in kInvoicePockets)
+                  DropdownMenuItem(value: pay, child: Text(pay)),
+              ],
+              onChanged: (v) => setState(() => _payment = v ?? 'Cash'),
+            ),
+            const SizedBox(height: 12),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(_error!, style: const TextStyle(color: Colors.red)),
+              ),
+            FilledButton(
+              onPressed: qty <= 0 || qty > onHand ? null : _save,
+              child: const Text('Save'),
+            ),
+          ] else
+            Ui.empty('Search or scan a stock product above.'),
         ],
       ),
     );

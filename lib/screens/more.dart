@@ -12,7 +12,6 @@ import '../data/store.dart';
 import '../widgets/date_filter.dart';
 import '../widgets/store_scope.dart';
 import 'money.dart';
-import 'services.dart';
 
 /// "More" hub — the sections that live off the bottom nav: Customers +
 /// Khata, Cash Register, Expenses, Vendors, Printing, Recharge, Online
@@ -1120,6 +1119,98 @@ class _PrintingPageState extends State<PrintingPage> {
   String _q = '';
   String _groupFilter = 'All';
 
+  /// Tap a price to edit it in place: the edit writes the single
+  /// Services List price (one price list — the invoice + Print picker
+  /// and Quick Sale read the same list). Old bills keep saved totals.
+  Future<void> _editPrice(ShopStore store, Map<String, dynamic> s) async {
+    final price = await Ui.moneyPrompt(
+      context,
+      title: 'Price — ${s['name']}',
+      initial: (s['price'] as num?)?.toDouble() ?? 0,
+    );
+    if (price == null) return;
+    await store.updateServicePrice(s['id'] as String, price);
+    if (mounted) {
+      Ui.snack(
+        context,
+        '${s['name']} is now ${rs(price)} — invoice picker and Quick Sale follow it.',
+      );
+    }
+  }
+
+  /// "Printing price list" card (web v16b part 1): the single Services
+  /// List price list, grouped Photo / Colour / Black & White / Other.
+  /// Scanning stays OUT of printing everywhere.
+  Widget _priceListCard(ShopStore store) {
+    final services = store.printingServices();
+    const groups = ['Photo', 'Colour', 'B&W', ''];
+    String groupLabel(String g) => switch (g) {
+      'Photo' => 'Photo',
+      'Colour' => 'Colour',
+      'B&W' => 'Black & White',
+      _ => 'Other printing',
+    };
+    return Card(
+      margin: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Row(
+              children: [
+                Icon(Icons.print, size: 20),
+                SizedBox(width: 8),
+                Text(
+                  'Printing price list',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                ),
+              ],
+            ),
+            const Text(
+              'Tap a price to edit it — one price list, also used by the '
+              'invoice picker and Quick Sale.',
+              style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+            ),
+            const SizedBox(height: 8),
+            if (services.isEmpty)
+              Ui.empty('No printing services yet.')
+            else
+              for (final group in groups)
+                if (services.any(
+                  (s) =>
+                      store.printGroupOf(s['name'] as String? ?? '') == group,
+                )) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8, bottom: 2),
+                    child: Text(
+                      groupLabel(group),
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                  for (final s in services.where(
+                    (s) =>
+                        store.printGroupOf(s['name'] as String? ?? '') == group,
+                  ))
+                    ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(s['name'] as String? ?? ''),
+                      trailing: TextButton(
+                        onPressed: () => _editPrice(store, s),
+                        child: Text(
+                          rs((s['price'] as num?)?.toDouble() ?? 0),
+                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ),
+                ],
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final store = widget.store ?? _store(context);
@@ -1154,6 +1245,7 @@ class _PrintingPageState extends State<PrintingPage> {
         body: ListView(
           padding: const EdgeInsets.only(bottom: 24),
           children: [
+            _priceListCard(store),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
               child: DateFilterBar(
@@ -1170,30 +1262,12 @@ class _PrintingPageState extends State<PrintingPage> {
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
-              child: Row(
-                children: [
-                  const Expanded(
-                    child: Text(
-                      'Prices from Services List — B&W Rs 20/page · '
-                      'Colour Rs 30/page · Total = Pages × Rate.',
-                      style: TextStyle(color: ShopTheme.muted, fontSize: 12),
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: () => pushStorePage(
-                      context,
-                      store,
-                      _TabPageWrapLite(
-                        title: 'Services',
-                        store: store,
-                        child: ServicesScreen(store: store),
-                      ),
-                    ),
-                    child: const Text('Edit in Services List'),
-                  ),
-                ],
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 4, 16, 0),
+              child: Text(
+                'Total = Pages × Rate · single/duplex same rate. '
+                'Tap a price in the list above to edit it.',
+                style: TextStyle(color: ShopTheme.muted, fontSize: 12),
               ),
             ),
             Padding(
@@ -1309,25 +1383,6 @@ class _PrintingPageState extends State<PrintingPage> {
       ),
     );
   }
-}
-
-/// Minimal AppBar wrapper so a bottom-nav tab screen (Services) can be
-/// pushed as a page from the Printing history note.
-class _TabPageWrapLite extends StatelessWidget {
-  const _TabPageWrapLite({
-    required this.title,
-    required this.store,
-    required this.child,
-  });
-  final String title;
-  final ShopStore store;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: Text(title)),
-    body: child,
-  );
 }
 
 // ---------------------------------------------------------------------------

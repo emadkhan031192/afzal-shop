@@ -51,11 +51,12 @@ class TurnoverProfit {
 
 /// Split a sale line into turnover and profit.
 ///
-/// [kind] is one of: 'product', 'service', 'printing', 'online', 'recharge'.
+/// [kind] is one of: 'product', 'service', 'printing', 'custom', 'online',
+/// 'recharge'.
 /// * online / recharge: turnover = full [amount], profit = commission only.
 /// * product: turnover = sell*qty, profit = (sell-buy)*qty.
-/// * service / printing: turnover = amount, profit = amount (no buy cost
-///   recorded in v15 — the whole fee is the shop's earning).
+/// * service / printing / custom: turnover = amount, profit = amount (no buy
+///   cost recorded in v15 — the whole fee is the shop's earning).
 TurnoverProfit turnoverProfitFor({
   required String kind,
   required double amount,
@@ -75,6 +76,7 @@ TurnoverProfit turnoverProfitFor({
       );
     case 'service':
     case 'printing':
+    case 'custom':
       return TurnoverProfit(amount, amount);
     default:
       return TurnoverProfit(amount, amount);

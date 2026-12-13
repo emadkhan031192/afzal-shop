@@ -221,10 +221,31 @@ void main() {
     expect(find.textContaining('expenses ='), findsOneWidget);
   });
 
+  /// Scroll the top (pushed) page's ListView until [text] is visible.
+  /// `find.byType(Scrollable).last` is the WRONG scrollable here: once
+  /// the search TextField builds, its inner Scrollable is last — the
+  /// page's own ListView Scrollable is the ListView's first descendant
+  /// Scrollable (it is an ancestor of the field's).
+  Future<void> scrollPageList(WidgetTester tester, String text) async {
+    await tester.scrollUntilVisible(
+      find.text(text),
+      300,
+      scrollable: find
+          .descendant(
+            of: find.byType(ListView).last,
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await tester.pumpAndSettle();
+  }
+
   testWidgets('Dashboard Print button opens Printing history', (tester) async {
     await pumpShell(tester);
     await tester.tap(find.widgetWithText(FilledButton, 'Print'));
     await tester.pumpAndSettle();
+    // The price-list card sits above the history now — scroll to it.
+    await scrollPageList(tester, 'Printing jobs');
     expect(find.text('Printing jobs'), findsOneWidget);
     expect(find.text('+ New Print Sale'), findsOneWidget);
     expect(find.text('No printing jobs on this date'), findsOneWidget);
@@ -280,7 +301,11 @@ void main() {
     tester,
   ) async {
     await pumpShell(tester);
-    await openShortcut(tester, 'Printing', 'Printing jobs');
+    // The price-list card is above the fold; the history heading is
+    // below it, so confirm the page opened on the card, then scroll.
+    await openShortcut(tester, 'Printing', 'Printing price list', stay: true);
+    await scrollPageList(tester, 'Printing jobs');
+    expect(find.text('Printing jobs'), findsWidgets);
   });
 
   testWidgets('Home shortcut Online Txns opens Online Transactions page', (

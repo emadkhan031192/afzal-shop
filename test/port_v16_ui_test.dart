@@ -223,12 +223,15 @@ void main() {
       expect(find.textContaining('Photocopy'), findsWidgets);
       expect(find.textContaining('Videography'), findsNothing);
       expect(find.textContaining('CV Designing'), findsNothing);
-      // Pick Photocopy: the rate auto-fills read-only (Rs 10 / page).
+      // Pick Photocopy: the rate auto-fills (Rs 10 / page); the line's
+      // price can still be adjusted on the invoice afterwards.
       await tester.tap(find.textContaining('Photocopy').first);
       await tester.pumpAndSettle();
       expect(find.text('Rate: Rs 10 / page'), findsOneWidget);
       expect(
-        find.text('Price is from Services List — read-only.'),
+        find.text(
+          'Price auto-fills from Services List — adjust it on the invoice line if needed.',
+        ),
         findsOneWidget,
       );
       await tester.enterText(
@@ -408,11 +411,21 @@ void main() {
     expect(find.text('WhatsApp'), findsOneWidget);
     expect(find.text('Total'), findsWidgets);
     expect(find.text('Balance Due (Total − Paid)'), findsOneWidget);
+    // The Professional preview is tall — 'Saved customers' and the
+    // payment dropdown sit below the fold now, so scroll to them.
+    await seeOnInvoiceForm(tester, 'Saved customers');
     expect(find.text('Saved customers'), findsOneWidget);
     await seeOnInvoiceForm(tester, 'Save this customer permanently');
     // All 7 payment pockets in the dropdown.
-    await seeOnInvoiceForm(tester, 'Cash');
-    await tester.tap(find.text('Cash').first);
+    await seeOnInvoiceForm(tester, 'Payment method');
+    // Tap the dropdown's own 'Cash' (the preview's Date & Payment box
+    // also shows 'Cash', so scope the tap to the dropdown).
+    await tester.tap(
+      find.descendant(
+        of: find.byType(DropdownButtonFormField<String>),
+        matching: find.text('Cash'),
+      ),
+    );
     await tester.pumpAndSettle();
     for (final p in [
       'Cash',

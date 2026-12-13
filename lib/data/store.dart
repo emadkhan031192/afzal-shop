@@ -1852,11 +1852,14 @@ class ShopStore extends ChangeNotifier {
       'ts': now,
     });
     // Groups for the Paid-now split (proportional to group totals).
+    // A 'custom' line is a free-text invoice-only line: it counts in the
+    // 'sales' group (money + profit, no stock, no order, no service
+    // created) exactly like the web v16b port.
     double sumKind(String kind) =>
         lines.where((l) => l.kind == kind).fold(0.0, (a, l) => a + l.total);
-    final prodTotal = sumKind('product');
+    final prodTotal = sumKind('product') + sumKind('custom');
     final prodProfit = lines
-        .where((l) => l.kind == 'product')
+        .where((l) => l.kind == 'product' || l.kind == 'custom')
         .fold(0.0, (a, l) => a + l.total); // no buy cost stored: margin = price
     final svcTotal = sumKind('service');
     final printTotal = sumKind('printing');
@@ -2605,6 +2608,18 @@ class ShopStore extends ChangeNotifier {
         .where((s) => (s['name'] as String?) == serviceName)
         .firstOrNull;
     return (row?['price'] as num?)?.toDouble() ?? 0;
+  }
+
+  /// Change one service's price in the single Services List (the price
+  /// list the Printing tab, the invoice + Print picker and Quick Sale
+  /// all read from). Old bills keep their saved totals — this only
+  /// changes future bills. No-op when the id is unknown.
+  Future<void> updateServicePrice(String id, double price) async {
+    final i = services.indexWhere((e) => (e['id'] as String?) == id);
+    if (i < 0) return;
+    services[i] = {...services[i], 'price': price};
+    await _saveProfileDoc();
+    notifyListeners();
   }
 
   /// Makes sure the real printing price list exists: adds any missing
@@ -4094,7 +4109,7 @@ class ShopStore extends ChangeNotifier {
       );
       backfilled++;
     }
-    // --- Backfill: invoice groups (product / service / printing) ---
+    // --- Backfill: invoice groups (product / custom / service / printing) ---
     for (final inv in col('invoices')) {
       final number = (inv['number'] as String?) ?? (inv['id'] as String?) ?? '';
       if (number.startsWith('QS-')) continue;
@@ -4105,11 +4120,14 @@ class ShopStore extends ChangeNotifier {
             0.0,
             (a, l) => a + _num(Map<String, dynamic>.from(l as Map), 'total'),
           );
-      final prodTotal = groupTotal('product');
+      // A 'custom' line counts in the 'sales' group too (see
+      // createInvoice): money + profit, no stock, no order.
+      final prodTotal = groupTotal('product') + groupTotal('custom');
       final prodProfit = col('sales')
           .where(
             (s) =>
-                (s['invoice'] as String?) == number && s['type'] == 'product',
+                (s['invoice'] as String?) == number &&
+                (s['type'] == 'product' || s['type'] == 'custom'),
           )
           .fold(0.0, (a, s) => a + _num(s, 'profit'));
       final svcTotal = groupTotal('service');

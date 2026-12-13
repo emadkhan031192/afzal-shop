@@ -227,13 +227,15 @@ int nextInvoiceSeq(Iterable<String> todaysNumbers, String dateKey) {
   return max + 1;
 }
 
-/// One mixed-invoice line: stock / printing / service / online / recharge.
-/// Load and Online used to be invoice lines only on their own screens;
-/// an invoice may now carry them too (online Send / recharge lines post
-/// money exactly like their own screens do).
+/// One mixed-invoice line: stock / printing / service / custom / online /
+/// recharge. Load and Online used to be invoice lines only on their own
+/// screens; an invoice may now carry them too (online Send / recharge lines
+/// post money exactly like their own screens do). A 'custom' line is a
+/// free-text line (name + price + qty) that exists only on its invoice —
+/// it never creates a permanent service and never touches stock.
 class InvoiceLine {
   final String
-  kind; // 'product' | 'printing' | 'service' | 'online' | 'recharge'
+  kind; // 'product' | 'printing' | 'service' | 'custom' | 'online' | 'recharge'
   final String name;
   final double price;
   final int qty;

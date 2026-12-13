@@ -143,25 +143,52 @@ class _ServicesScreenState extends State<ServicesScreen> {
 
   Future<void> _editService([Map<String, dynamic>? s]) async {
     final name = TextEditingController(text: s?['name'] as String? ?? '');
+    var cat = (s?['cat'] as String?) ?? 'Other';
+    const cats = [
+      'Other',
+      'Printing',
+      'Design',
+      'Online Services',
+      'Videography',
+      'Digital Marketing',
+    ];
+    if (!cats.contains(cat)) cat = 'Other';
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(s == null ? 'Add service' : 'Edit service'),
-        content: TextField(
-          controller: name,
-          decoration: Ui.dec('Service name'),
-          autofocus: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text(s == null ? 'Add service' : 'Edit service'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: name,
+                decoration: Ui.dec('Service name'),
+                autofocus: true,
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                initialValue: cat,
+                decoration: Ui.dec('Category'),
+                items: [
+                  for (final c in cats)
+                    DropdownMenuItem(value: c, child: Text(c)),
+                ],
+                onChanged: (v) => setDialogState(() => cat = v ?? 'Other'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Save'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Save'),
-          ),
-        ],
       ),
     );
     if (ok != true || name.text.trim().isEmpty) return;
@@ -174,7 +201,7 @@ class _ServicesScreenState extends State<ServicesScreen> {
       store.services.add({
         'id': ShopStore.newId('sv'),
         'name': name.text.trim(),
-        'cat': 'Other',
+        'cat': cat,
         'price': price ?? 0.0,
       });
     } else {
@@ -183,11 +210,18 @@ class _ServicesScreenState extends State<ServicesScreen> {
         store.services[i] = {
           ...store.services[i],
           'name': name.text.trim(),
+          'cat': cat,
           'price': price ?? 0.0,
         };
       }
     }
     await store.saveProfile();
+    if (mounted && cat == 'Printing') {
+      Ui.snack(
+        context,
+        'Printing service added — its price lives on the Printing tab.',
+      );
+    }
   }
 
   @override
@@ -207,7 +241,17 @@ class _ServicesScreenState extends State<ServicesScreen> {
               style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
             ),
           ),
-          ...store.services.map(
+          // Web v16b part 1: printing services live on the Printing tab
+          // (one price list) — this list shows non-printing only.
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 0, 16, 4),
+            child: Text(
+              'Printing services live on the Printing tab — their prices '
+              'are edited there.',
+              style: TextStyle(color: ShopTheme.muted, fontSize: 12),
+            ),
+          ),
+          ...store.nonPrintingServices().map(
             (s) => ListTile(
               leading: const Icon(Icons.design_services),
               title: Text(s['name'] as String),
