@@ -329,7 +329,10 @@ class _SellScreenState extends State<SellScreen> {
         qty: qty,
         ratePer1000: (item['ratePer1000'] as num?)?.toDouble() ?? 10,
       );
-      await store.createSale({
+      // v1.1.0+9: a Quick Sale product stamps its stock link on the
+      // sale record — without productId/items[], deleting it could
+      // never put the qty back into Stock (customer return).
+      final saleMap = <String, dynamic>{
         'type': kind,
         'desc': item['name'],
         'customer': customer,
@@ -340,7 +343,21 @@ class _SellScreenState extends State<SellScreen> {
         'payment': _payment,
         'date': date,
         'ts': now,
-      });
+      };
+      if (kind == 'product' && item['productId'] != null) {
+        saleMap['productId'] = item['productId'];
+        saleMap['items'] = [
+          {
+            'id': item['productId'],
+            'name': item['name'],
+            'price': price,
+            'buy': (item['buy'] as num?)?.toDouble() ?? 0,
+            'qty': qty,
+            'cat': 'product',
+          },
+        ];
+      }
+      await store.createSale(saleMap);
       if (kind == 'product' && item['productId'] != null) {
         await store.adjustStock(item['productId'] as String, -qty, sold: true);
       }

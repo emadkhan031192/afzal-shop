@@ -98,11 +98,17 @@ class ShopStore extends ChangeNotifier {
   bool lastSyncFailed = false;
   bool _everSynced = false;
 
+  /// v1.1.0+9: Firestore writes in flight right now. The pill shows
+  /// "Saving…" while this is > 0 and "Synced" only after it drains.
+  int _pendingWrites = 0;
+  int get pendingWrites => _pendingWrites;
+
   SyncStatus get syncStatus => syncStatusFor(
     demo: demo,
     firebaseReady: firebaseReady,
     everSynced: _everSynced,
     lastSyncFailed: lastSyncFailed,
+    pendingWrites: _pendingWrites,
   );
 
   /// Tap-to-retry from the sync pill: re-attempts a real Firestore read.
@@ -114,6 +120,7 @@ class ShopStore extends ChangeNotifier {
       // A re-applied snapshot can bring back stale rows; heal on the
       // spot so deleted/cleared data cannot reappear after a retry.
       await moneySelfHeal();
+      _startListeners();
       _everSynced = true;
       lastSyncFailed = false;
       notifyListeners();
@@ -267,61 +274,146 @@ class ShopStore extends ChangeNotifier {
       // Real printing price list (never duplicates, fixes Scanning).
       await ensurePrintingServices();
     }
+    // v1.1.0+9: live listeners AFTER the heal, so the app converges
+    // with the web without a restart (the old app only read Firestore
+    // once, at startup — a sale on the web never reached it).
+    if (_online) _startListeners();
     _refreshDerived();
     loading = false;
     notifyListeners();
+  }
+
+  /// Live Firestore listeners, one per collection + the profile doc.
+  /// Snapshots carrying our own un-acked writes are skipped (the local
+  /// cache already has them); everything else is applied through
+  /// [applyRemoteSnapshot], so tombstones and clear sequences still
+  /// guard against resurrection. Started once, after init's heal.
+  final List<StreamSubscription<dynamic>> _listeners = [];
+  StreamSubscription<dynamic>? _profileSub;
+
+  void _startListeners() {
+    if (!_online) return;
+    _stopListeners();
+    for (final c in kCollections) {
+      final sub = _ref(c).snapshots().listen(
+        (snap) {
+          if (snap.metadata.hasPendingWrites) return;
+          final rows = snap.docs.map((d) => {'id': d.id, ...d.data()}).toList();
+          applyRemoteSnapshot({c: rows});
+          _refreshDerived();
+          notifyListeners();
+        },
+        onError: (_) {
+          lastSyncFailed = true;
+          notifyListeners();
+        },
+      );
+      _listeners.add(sub);
+    }
+    // Profile doc (money base, services, tombstones): the web rewrites
+    // it on every money change, so a sale on the web must reach the
+    // app's balances without a restart.
+    _profileSub = _profileRef().snapshots().listen(
+      (snap) {
+        if (snap.metadata.hasPendingWrites) return;
+        final d = snap.data();
+        if (d == null) return;
+        _applyProfileData(d);
+        _refreshDerived();
+        notifyListeners();
+      },
+      onError: (_) {
+        lastSyncFailed = true;
+        notifyListeners();
+      },
+    );
+  }
+
+  void _stopListeners() {
+    for (final sub in _listeners) {
+      sub.cancel();
+    }
+    _listeners.clear();
+    _profileSub?.cancel();
+    _profileSub = null;
+  }
+
+  @override
+  void dispose() {
+    _stopListeners();
+    super.dispose();
+  }
+
+  /// Applies one profile document (money, services, rates, tombstones)
+  /// to the local store. Shared by [_loadFromFirestore] and the live
+  /// profile listener, so a change on the web reaches the app without a
+  /// restart. Returns the server's clear sequence, if any.
+  int? _applyProfileData(Map<String, dynamic> d) {
+    int? serverClearSeq;
+    if (d['profile'] is Map) {
+      profile = Map<String, dynamic>.from(d['profile'] as Map);
+      // UNION the server tombstones into the local set — never replace
+      // it. The server profile may be stale (written by a store that
+      // loaded before a delete), and replacing would wipe local
+      // tombstones and let deleted docs resurrect on the next load.
+      _deletedIds.addAll(
+        ((profile['deletedIds'] as List?) ?? []).map((e) => e.toString()),
+      );
+      profile['deletedIds'] = _deletedIds.toList();
+      serverClearSeq = (profile['clearSeq'] as num?)?.toInt() ?? 0;
+      if (serverClearSeq > _clearSeq) {
+        // Another device cleared the shop after our last load: adopt
+        // the clear locally before applying the snapshot.
+        _applyClearLocal(serverClearSeq);
+      }
+      _clearSeq = _clearSeq > serverClearSeq ? _clearSeq : serverClearSeq;
+      profile['clearSeq'] = _clearSeq;
+    }
+    if (d['services'] is List) {
+      services = (d['services'] as List)
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+    }
+    if (d['etRates'] is Map) {
+      etRates = Map<String, dynamic>.from(d['etRates'] as Map);
+    }
+    if (d['printRates'] is Map) {
+      printRates = Map<String, dynamic>.from(d['printRates'] as Map);
+    }
+    if (d['money'] is Map) {
+      money = Map<String, dynamic>.from(d['money'] as Map);
+      // v1.1.0+9: a money object last written by the web carries
+      // base.cash / base.load instead of cashBase / loadBase — adopt
+      // them as the base so the two sides never disagree about
+      // openings. (App-shaped money wins when both are present.)
+      if (money['cashBase'] == null && money['base'] is Map) {
+        final b = money['base'] as Map;
+        money['cashBase'] = (b['cash'] as num?)?.toDouble() ?? 0;
+        if (b['load'] is Map) {
+          money['loadBase'] = Map<String, dynamic>.from(b['load'] as Map);
+        }
+      }
+      money['loadBalances'] = Map<String, dynamic>.from(
+        (money['loadBalances'] as Map?) ?? <String, dynamic>{},
+      );
+      money['loadBase'] = Map<String, dynamic>.from(
+        (money['loadBase'] as Map?) ?? <String, dynamic>{},
+      );
+      money['onlineRates'] = Map<String, dynamic>.from(
+        (money['onlineRates'] as Map?) ?? {'send': 10.0, 'withdraw': 20.0},
+      );
+    }
+    if (d['thankYouTemplate'] is String) {
+      thankYouTemplate = d['thankYouTemplate'] as String;
+    }
+    return serverClearSeq;
   }
 
   Future<void> _loadFromFirestore() async {
     final prof = await _profileRef().get();
     int? serverClearSeq;
     if (prof.exists && prof.data() != null) {
-      final d = prof.data()!;
-      if (d['profile'] is Map) {
-        profile = Map<String, dynamic>.from(d['profile'] as Map);
-        // UNION the server tombstones into the local set — never replace
-        // it. The server profile may be stale (written by a store that
-        // loaded before a delete), and replacing would wipe local
-        // tombstones and let deleted docs resurrect on the next load.
-        _deletedIds.addAll(
-          ((profile['deletedIds'] as List?) ?? []).map((e) => e.toString()),
-        );
-        profile['deletedIds'] = _deletedIds.toList();
-        serverClearSeq = (profile['clearSeq'] as num?)?.toInt() ?? 0;
-        if (serverClearSeq > _clearSeq) {
-          // Another device cleared the shop after our last load: adopt
-          // the clear locally before applying the snapshot.
-          _applyClearLocal(serverClearSeq);
-        }
-        _clearSeq = _clearSeq > serverClearSeq ? _clearSeq : serverClearSeq;
-        profile['clearSeq'] = _clearSeq;
-      }
-      if (d['services'] is List) {
-        services = (d['services'] as List)
-            .map((e) => Map<String, dynamic>.from(e as Map))
-            .toList();
-      }
-      if (d['etRates'] is Map) {
-        etRates = Map<String, dynamic>.from(d['etRates'] as Map);
-      }
-      if (d['printRates'] is Map) {
-        printRates = Map<String, dynamic>.from(d['printRates'] as Map);
-      }
-      if (d['money'] is Map) {
-        money = Map<String, dynamic>.from(d['money'] as Map);
-        money['loadBalances'] = Map<String, dynamic>.from(
-          (money['loadBalances'] as Map?) ?? <String, dynamic>{},
-        );
-        money['loadBase'] = Map<String, dynamic>.from(
-          (money['loadBase'] as Map?) ?? <String, dynamic>{},
-        );
-        money['onlineRates'] = Map<String, dynamic>.from(
-          (money['onlineRates'] as Map?) ?? {'send': 10.0, 'withdraw': 20.0},
-        );
-      }
-      if (d['thankYouTemplate'] is String) {
-        thankYouTemplate = d['thankYouTemplate'] as String;
-      }
+      serverClearSeq = _applyProfileData(prof.data()!);
     }
     final snapshot = <String, List<Map<String, dynamic>>>{};
     for (final c in kCollections) {
@@ -448,14 +540,16 @@ class ShopStore extends ChangeNotifier {
     // a stale profile that lacks them.
     profile['deletedIds'] = _deletedIds.toList();
     profile['clearSeq'] = _clearSeq;
-    await _profileRef().set({
-      'profile': profile,
-      'services': services,
-      'etRates': etRates,
-      'printRates': printRates,
-      'money': money,
-      'thankYouTemplate': thankYouTemplate,
-    }, SetOptions(merge: true));
+    await _trackedWrite(
+      () => _profileRef().set({
+        'profile': profile,
+        'services': services,
+        'etRates': etRates,
+        'printRates': printRates,
+        'money': money,
+        'thankYouTemplate': thankYouTemplate,
+      }, SetOptions(merge: true)),
+    );
   }
 
   Future<void> saveProfile() async {
@@ -492,12 +586,17 @@ class ShopStore extends ChangeNotifier {
     _cols[coll]!.add(row);
     notifyListeners();
     if (_online) {
+      _pendingWrites++;
+      notifyListeners();
       try {
         await _ref(coll).doc(id).set(_firestoreSafe(row));
         _everSynced = true;
       } catch (_) {
         // Queued by the persistent cache; local list already updated.
         lastSyncFailed = true;
+      } finally {
+        _pendingWrites--;
+        notifyListeners();
       }
     }
     return id;
@@ -515,11 +614,16 @@ class ShopStore extends ChangeNotifier {
       notifyListeners();
     }
     if (_online) {
+      _pendingWrites++;
+      notifyListeners();
       try {
         await _ref(coll).doc(id).update(_firestoreSafe(patch));
         _everSynced = true;
       } catch (_) {
         lastSyncFailed = true;
+      } finally {
+        _pendingWrites--;
+        notifyListeners();
       }
     }
   }
@@ -528,12 +632,35 @@ class ShopStore extends ChangeNotifier {
     _cols[coll]!.removeWhere((e) => e['id'] == id);
     notifyListeners();
     if (_online) {
+      _pendingWrites++;
+      notifyListeners();
       try {
         await _ref(coll).doc(id).delete();
         _everSynced = true;
       } catch (_) {
         lastSyncFailed = true;
+      } finally {
+        _pendingWrites--;
+        notifyListeners();
       }
+    }
+  }
+
+  /// Runs one Firestore write while the "Saving…" pill is up. Local
+  /// lists are already updated by the caller — this only tracks the
+  /// in-flight write so the pill is honest about it.
+  Future<void> _trackedWrite(Future<void> Function() write) async {
+    if (!_online) return;
+    _pendingWrites++;
+    notifyListeners();
+    try {
+      await write();
+      _everSynced = true;
+    } catch (_) {
+      lastSyncFailed = true;
+    } finally {
+      _pendingWrites--;
+      notifyListeners();
     }
   }
 
@@ -565,15 +692,12 @@ class ShopStore extends ChangeNotifier {
       notifyListeners();
     }
     if (_online) {
-      try {
-        await _ref('stock').doc(productId).update({
+      await _trackedWrite(
+        () => _ref('stock').doc(productId).update({
           'qty': FieldValue.increment(delta),
           if (sold) 'lastSoldAt': DateTime.now().millisecondsSinceEpoch,
-        });
-        _everSynced = true;
-      } catch (_) {
-        lastSyncFailed = true;
-      }
+        }),
+      );
     }
   }
 
@@ -767,7 +891,7 @@ class ShopStore extends ChangeNotifier {
   double monthProfit() => roundMoney(
     moneyTxns
         .where((t) => (t['date'] as String? ?? '').startsWith(Ui.monthKey()))
-        .fold(0.0, (a, t) => a + _num(t, 'profitDelta')),
+        .fold(0.0, (a, t) => a + _txnProfit(t)),
   );
 
   /// Month turnover from the ledger (same revenue rule as [revenueOn]).
@@ -842,6 +966,35 @@ class ShopStore extends ChangeNotifier {
     return out;
   }
 
+  // v1.1.0+9 — ONE ledger, TWO shapes. The web writes legs as
+  // {cash, load, acct, profit}; the app writes {cashDelta, loadDelta,
+  // accountDelta, profitDelta}. Every reader goes through these so both
+  // sides count both shapes exactly once (a dual-written row carries
+  // identical values in both; the native field wins, never sum both).
+  // This is what closed the Rs 2,600 web-vs-app Cash gap (13-Dec-2026):
+  // the app was blind to web-shaped rows while both pills said Synced.
+  static double _txnCash(Map<String, dynamic> t) => t['cashDelta'] is num
+      ? (t['cashDelta'] as num).toDouble()
+      : _num(t, 'cash');
+  static double _txnProfit(Map<String, dynamic> t) => t['profitDelta'] is num
+      ? (t['profitDelta'] as num).toDouble()
+      : _num(t, 'profit');
+  static Map<String, double> _txnLoadBy(Map<String, dynamic> t) {
+    final d = _deltaMap(t['loadDelta']);
+    if (d.isNotEmpty) return d;
+    final company = (t['company'] as String?) ?? '';
+    final v = _num(t, 'load');
+    return (company.isNotEmpty && v != 0) ? {company: v} : {};
+  }
+
+  static Map<String, double> _txnAcctBy(Map<String, dynamic> t) {
+    final d = _deltaMap(t['accountDelta']);
+    if (d.isNotEmpty) return d;
+    final account = (t['account'] as String?) ?? '';
+    final v = _num(t, 'acct');
+    return (account.isNotEmpty && v != 0) ? {account: v} : {};
+  }
+
   /// Cash base (opening cash, edited in Settings — base only, no ledger
   /// row, so it can never double-count).
   double get cashBase => _num(money, 'cashBase');
@@ -860,19 +1013,19 @@ class ShopStore extends ChangeNotifier {
 
   double _ledgerCashSum([String? date]) => moneyTxns
       .where((t) => date == null || t['date'] == date)
-      .fold(0.0, (a, t) => a + _num(t, 'cashDelta'));
+      .fold(0.0, (a, t) => a + _txnCash(t));
 
   double _ledgerLoadSum(String company, [String? date]) => moneyTxns
       .where((t) => date == null || t['date'] == date)
-      .fold(0.0, (a, t) => a + (_deltaMap(t['loadDelta'])[company] ?? 0));
+      .fold(0.0, (a, t) => a + (_txnLoadBy(t)[company] ?? 0));
 
   double _ledgerAccountSum(String name, [String? date]) => moneyTxns
       .where((t) => date == null || t['date'] == date)
-      .fold(0.0, (a, t) => a + (_deltaMap(t['accountDelta'])[name] ?? 0));
+      .fold(0.0, (a, t) => a + (_txnAcctBy(t)[name] ?? 0));
 
   double _ledgerProfitSum([String? date]) => moneyTxns
       .where((t) => date == null || t['date'] == date)
-      .fold(0.0, (a, t) => a + _num(t, 'profitDelta'));
+      .fold(0.0, (a, t) => a + _txnProfit(t));
 
   /// Cash in Shop = base + every ledger cash leg. The ledger wins over
   /// any stored balance.
@@ -890,7 +1043,7 @@ class ShopStore extends ChangeNotifier {
     final out = <String>{...kLoadCompanies};
     out.addAll(_deltaMap(money['loadBase']).keys);
     for (final t in moneyTxns) {
-      out.addAll(_deltaMap(t['loadDelta']).keys);
+      out.addAll(_txnLoadBy(t).keys);
     }
     return out;
   }
@@ -930,10 +1083,9 @@ class ShopStore extends ChangeNotifier {
     };
     for (final t in moneyTxns) {
       if ((t['date'] as String? ?? '').compareTo(date) >= 0) continue;
-      cash += _num(t, 'cashDelta');
-      _deltaMap(t['loadDelta']).forEach((k, v) => load[k] = (load[k] ?? 0) + v);
-      _deltaMap(t['accountDelta'])
-          .forEach((k, v) => accounts[k] = (accounts[k] ?? 0) + v);
+      cash += _txnCash(t);
+      _txnLoadBy(t).forEach((k, v) => load[k] = (load[k] ?? 0) + v);
+      _txnAcctBy(t).forEach((k, v) => accounts[k] = (accounts[k] ?? 0) + v);
     }
     return {
       'date': date,
@@ -956,6 +1108,19 @@ class ShopStore extends ChangeNotifier {
     for (final row in col('onlineAccounts')) {
       row['balance'] = onlineBalance((row['name'] as String?) ?? '');
     }
+    // v1.1.0+9: web-shaped base mirror — the web reads money['base']
+    // (cash / load / accounts) as its openings, so both sides agree on
+    // the base even when only one side wrote it last.
+    money['base'] = {
+      'cash': cashBase,
+      'load': {for (final c in _loadCompanies) c: loadBase(c)},
+      'accounts': {
+        for (final a in col('onlineAccounts'))
+          ((a['name'] as String?) ?? ''): _onlineOpening(
+            (a['name'] as String?) ?? '',
+          ),
+      },
+    };
   }
 
   /// After any money change: recompute mirrors, save the profile doc,
@@ -1007,6 +1172,13 @@ class ShopStore extends ChangeNotifier {
         for (final e in accountDelta.entries) e.key: roundMoney(e.value),
       },
       'profitDelta': roundMoney(profitDelta),
+      // v1.1.0+9 dual-write: the web reads cash/load/acct/profit, so
+      // every new row carries both shapes with identical values
+      // (readers prefer their native field, never sum both).
+      'cash': roundMoney(cashDelta),
+      'load': roundMoney(loadDelta.values.fold(0.0, (a, v) => a + v)),
+      'acct': roundMoney(accountDelta.values.fold(0.0, (a, v) => a + v)),
+      'profit': roundMoney(profitDelta),
       'amount': roundMoney(amount),
       'udhar': roundMoney(udhar),
       'ref': ref,
@@ -1824,25 +1996,45 @@ class ShopStore extends ChangeNotifier {
     final date = Ui.todayKey();
     final now = DateTime.now().millisecondsSinceEpoch;
     final isCashPocket = pocket == 'Cash';
+    // v1.1.0+9: the invoice carries BOTH shapes — `lines` (app) and
+    // `items` (web) — so a sale deleted on either side finds its line,
+    // its stock link and its money share without fuzzy matching.
+    final lineMaps = lines
+        .map(
+          (l) => {
+            'kind': l.kind,
+            'name': l.name,
+            'price': l.price,
+            'qty': l.qty,
+            'total': l.total,
+            'provider': l.provider,
+            'txnAmount': l.txnAmount,
+            'productId': l.productId,
+          },
+        )
+        .toList();
+    final itemMaps = lines
+        .map(
+          (l) => {
+            'id': l.productId ?? '',
+            'cat': l.kind,
+            'name': l.name,
+            'price': l.price,
+            'qty': l.qty,
+            'total': l.total,
+            'provider': l.provider,
+            'txnAmount': l.txnAmount,
+            'productId': l.productId,
+          },
+        )
+        .toList();
     await add('invoices', {
       'number': number,
       'customer': customer,
       'phone': phone,
       'address': address,
-      'lines': lines
-          .map(
-            (l) => {
-              'kind': l.kind,
-              'name': l.name,
-              'price': l.price,
-              'qty': l.qty,
-              'total': l.total,
-              'provider': l.provider,
-              'txnAmount': l.txnAmount,
-              'productId': l.productId,
-            },
-          )
-          .toList(),
+      'lines': lineMaps,
+      'items': itemMaps,
       'subtotal': totals.subtotal,
       'total': totals.total,
       'paid': paidNow,
@@ -1915,6 +2107,21 @@ class ShopStore extends ChangeNotifier {
         'invoice': number,
         'invoiceNo': number,
         'productId': line.productId,
+        // v1.1.0+9: items[] is the web's stock link — a product sale
+        // deleted on the web restores stock from it. (buy 0: the app
+        // stores no buy cost; margin = price.)
+        'items': line.kind == 'product' && line.productId != null
+            ? [
+                {
+                  'id': line.productId,
+                  'name': line.name,
+                  'price': line.price,
+                  'buy': 0,
+                  'qty': line.qty,
+                  'cat': 'product',
+                },
+              ]
+            : null,
         'date': date,
         'ts': now,
       });
@@ -2295,13 +2502,11 @@ class ShopStore extends ChangeNotifier {
       final pay = (t['pocket'] as String?) ?? '';
       if (payment.isNotEmpty && pay != payment) continue;
       final row = cats[cat]!;
-      final profit = _num(t, 'profitDelta');
+      final profit = _txnProfit(t);
       row['earned'] = row['earned']! + profit;
       final cashIn =
-          (_num(t, 'cashDelta') > 0 ? _num(t, 'cashDelta') : 0) +
-          _deltaMap(t['accountDelta']).values
-              .where((v) => v > 0)
-              .fold(0.0, (a, v) => a + v);
+          (_txnCash(t) > 0 ? _txnCash(t) : 0) +
+          _txnAcctBy(t).values.where((v) => v > 0).fold(0.0, (a, v) => a + v);
       row['cash'] = row['cash']! + cashIn;
       row['udhar'] = row['udhar']! + _num(t, 'udhar');
       if (cat == 'Load' || cat == 'Online') {
@@ -2674,6 +2879,296 @@ class ShopStore extends ChangeNotifier {
           .where((i) => i['number'] == numberOrId || i['id'] == numberOrId)
           .firstOrNull;
 
+  /// Invoice lines in EITHER shape: app invoices carry `lines` (kind),
+  /// web invoices carry `items` (cat). Normalised to kind / name /
+  /// price / qty / total / productId so both sides read both shapes.
+  List<Map<String, dynamic>> _invLines(Map<String, dynamic> inv) {
+    final raw = (inv['lines'] as List?) ?? (inv['items'] as List?) ?? [];
+    return raw.map((l) {
+      final m = Map<String, dynamic>.from(l as Map);
+      final qty = (m['qty'] as num?)?.toInt() ?? 1;
+      final total = _num(m, 'total') != 0
+          ? _num(m, 'total')
+          : _num(m, 'price') * qty;
+      return {
+        'kind': (m['kind'] as String?) ?? (m['cat'] as String?) ?? '',
+        'name': (m['name'] as String?) ?? '',
+        'price': _num(m, 'price'),
+        'qty': qty,
+        'total': total,
+        'productId': (m['productId'] as String?) ?? (m['id'] as String?) ?? '',
+        'provider': (m['provider'] as String?) ?? '',
+      };
+    }).toList();
+  }
+
+  /// The ledger group a sale type's line belongs to (mirrors the web's
+  /// delLedgerCat): product/custom -> sales, service -> services,
+  /// printing -> printing, online -> online, recharge/load -> load.
+  static String _saleLedgerCat(String type) => switch (type) {
+    'product' || 'custom' => 'sales',
+    'service' => 'services',
+    'printing' => 'printing',
+    'online' => 'online',
+    'recharge' || 'load' => 'load',
+    _ => '',
+  };
+
+  /// Finds a sale's invoice without an invoiceNo stamp (web-created
+  /// sales carry none): same date + customer + a line whose name and
+  /// total match the sale, as the web's delFindInvoiceForSale does.
+  Map<String, dynamic>? _findInvoiceForSale(Map<String, dynamic> sale) {
+    final desc = (sale['desc'] as String?) ?? '';
+    final amount = _num(sale, 'amount');
+    final date = (sale['date'] as String?) ?? '';
+    final customer = (sale['customer'] as String?) ?? '';
+    for (final inv in col('invoices')) {
+      if ((inv['date'] as String?) != date) continue;
+      if (((inv['customer'] as String?) ?? '') != customer) continue;
+      final hit = _invLines(inv).any((l) {
+        final name = (l['name'] as String?) ?? '';
+        return name.isNotEmpty &&
+            desc.isNotEmpty &&
+            (desc == name || desc.startsWith(name) || name.startsWith(desc)) &&
+            (_num(l, 'total') - amount).abs() < 0.01;
+      });
+      if (hit) return inv;
+    }
+    return null;
+  }
+
+  /// Reverses one sale's share of its invoice's group ledger rows
+  /// (allocPaid-proportional, exactly as the web does) and removes the
+  /// line from the invoice, shrinking the bill — so the self-heal can
+  /// never re-post the deleted line's money from the surviving invoice.
+  /// The invoice shell stays (total 0 when its last line goes) so
+  /// linked orders are never orphaned. Returns the reversed legs.
+  Future<Map<String, double>> _reverseInvoiceLineShare(
+    Map<String, dynamic> inv,
+    Map<String, dynamic> sale,
+  ) async {
+    final out = {'cash': 0.0, 'profit': 0.0, 'amount': 0.0};
+    final number = (inv['number'] as String?) ?? (inv['id'] as String?) ?? '';
+    final type = (sale['type'] as String?) ?? '';
+    final cat = _saleLedgerCat(type);
+    if (cat.isEmpty || number.isEmpty) return out;
+    final lines = _invLines(inv);
+    final lineTotal = _num(sale, 'amount');
+    final groupTotal = lines
+        .where((l) => _saleLedgerCat((l['kind'] as String?) ?? '') == cat)
+        .fold(0.0, (a, l) => a + _num(l, 'total'));
+    if (groupTotal <= 0) return out;
+    final share = (lineTotal / groupTotal).clamp(0.0, 1.0);
+    double red(double v) => roundMoney(v * (1 - share));
+    for (final t in List.of(
+      moneyTxns.where(
+        (t) =>
+            (t['invoiceNo'] as String?) == number &&
+            (t['cat'] as String?) == cat &&
+            (t['kind'] as String?) == 'sale',
+      ),
+    )) {
+      final tid = t['id'] as String;
+      out['cash'] = (out['cash'] ?? 0) + roundMoney(_txnCash(t) * share);
+      out['profit'] = (out['profit'] ?? 0) + roundMoney(_txnProfit(t) * share);
+      out['amount'] =
+          (out['amount'] ?? 0) + roundMoney(_num(t, 'amount') * share);
+      final newCash = red(_txnCash(t));
+      final newProfit = red(_txnProfit(t));
+      final newAmount = red(_num(t, 'amount'));
+      final newUdhar = red(_num(t, 'udhar'));
+      final newLoadBy = {
+        for (final e in _txnLoadBy(t).entries) e.key: red(e.value),
+      };
+      final newAcctBy = {
+        for (final e in _txnAcctBy(t).entries) e.key: red(e.value),
+      };
+      final empty =
+          newCash.abs() < 0.005 &&
+          newProfit.abs() < 0.005 &&
+          newAmount.abs() < 0.005 &&
+          newUdhar.abs() < 0.005 &&
+          newLoadBy.values.every((v) => v.abs() < 0.005) &&
+          newAcctBy.values.every((v) => v.abs() < 0.005);
+      if (empty) {
+        await remove('moneyTxns', tid);
+      } else {
+        await update('moneyTxns', tid, {
+          'cash': newCash,
+          'cashDelta': newCash,
+          'profit': newProfit,
+          'profitDelta': newProfit,
+          'amount': newAmount,
+          'udhar': newUdhar,
+          'load': newLoadBy.values.fold(0.0, (a, v) => a + v),
+          'loadDelta': newLoadBy,
+          'acct': newAcctBy.values.fold(0.0, (a, v) => a + v),
+          'accountDelta': newAcctBy,
+        });
+      }
+    }
+    // Remove the line from the invoice (both shapes) and shrink the
+    // bill: paid falls by its paid share, due follows total − paid.
+    final desc = (sale['desc'] as String?) ?? '';
+    bool lineMatch(Map<String, dynamic> l) {
+      final name = (l['name'] as String?) ?? '';
+      return name.isNotEmpty &&
+          desc.isNotEmpty &&
+          (desc == name || desc.startsWith(name) || name.startsWith(desc)) &&
+          (_num(l, 'total') - lineTotal).abs() < 0.01;
+    }
+
+    final patch = <String, dynamic>{};
+    for (final key in ['lines', 'items']) {
+      final raw = (inv[key] as List?) ?? [];
+      if (raw.isEmpty) continue;
+      final kept = raw
+          .map((l) => Map<String, dynamic>.from(l as Map))
+          .where((l) => !lineMatch(l))
+          .toList();
+      if (kept.length != raw.length) patch[key] = kept;
+    }
+    if (patch.isNotEmpty) {
+      final totalBefore = _num(inv, 'total');
+      final paidBefore = _num(inv, 'paid');
+      final newTotal = (totalBefore - lineTotal)
+          .clamp(0, double.infinity)
+          .toDouble();
+      final paidShare = totalBefore > 0
+          ? roundMoney(paidBefore * (lineTotal / totalBefore))
+          : 0.0;
+      final newPaid = (paidBefore - paidShare)
+          .clamp(0, double.infinity)
+          .toDouble();
+      patch['subtotal'] = roundMoney(
+        (_num(inv, 'subtotal') != 0 ? _num(inv, 'subtotal') : totalBefore) -
+            lineTotal,
+      ).clamp(0, double.infinity);
+      patch['total'] = roundMoney(newTotal);
+      patch['paid'] = roundMoney(newPaid);
+      patch['due'] = roundMoney(newTotal - newPaid);
+      await update('invoices', inv['id'] as String, patch);
+    }
+    return out;
+  }
+
+  /// Stock-back candidates for one deleted product sale, in order:
+  /// the sale's items[] (web shape), its productId/qty (app shape),
+  /// and the invoice line. Deduped by id+qty so one line restores once.
+  List<({String id, String name, int qty, double buy, double sell})>
+  _saleStockCandidates(Map<String, dynamic> sale, Map<String, dynamic>? inv) {
+    final cands =
+        <({String id, String name, int qty, double buy, double sell})>[];
+    for (final it in (sale['items'] as List?) ?? []) {
+      final m = Map<String, dynamic>.from(it as Map);
+      cands.add((
+        id: (m['id'] as String?) ?? '',
+        name: (m['name'] as String?) ?? (sale['desc'] as String?) ?? '',
+        qty: (m['qty'] as num?)?.toInt() ?? 0,
+        buy: _num(m, 'buy'),
+        sell: _num(m, 'price') != 0 ? _num(m, 'price') : _num(m, 'sell'),
+      ));
+    }
+    final pid = (sale['productId'] as String?) ?? '';
+    if (pid.isNotEmpty) {
+      final qty = (sale['qty'] as num?)?.toInt() ?? 1;
+      cands.add((
+        id: pid,
+        name: (sale['desc'] as String?) ?? '',
+        qty: qty,
+        buy: 0,
+        sell: qty > 0 ? roundMoney(_num(sale, 'amount') / qty) : 0,
+      ));
+    }
+    if (inv != null) {
+      final desc = (sale['desc'] as String?) ?? '';
+      for (final l in _invLines(inv)) {
+        if ((l['kind'] as String?) != 'product') continue;
+        final name = (l['name'] as String?) ?? '';
+        if (name.isEmpty ||
+            !(desc == name || desc.startsWith(name) || name.startsWith(desc))) {
+          continue;
+        }
+        cands.add((
+          id: (l['productId'] as String?) ?? '',
+          name: name,
+          qty: (l['qty'] as num?)?.toInt() ?? 1,
+          buy: 0,
+          sell: _num(l, 'price'),
+        ));
+      }
+    }
+    final seen = <String>{};
+    return cands
+        .where((c) => c.qty > 0 && seen.add('${c.id}|${c.qty}'))
+        .toList();
+  }
+
+  /// Puts [qty] of one product back into Stock. If the row exists it is
+  /// incremented; if the product was deleted from Stock meanwhile, the
+  /// row is re-created with its ORIGINAL id (the return is a deliberate
+  /// new fact, so its tombstone — if any — is lifted; otherwise the
+  /// next snapshot would drop the returned row again) so the qty stays
+  /// visible and sellable. Never silently drops the qty.
+  Future<int> _restoreStockQty(
+    String id,
+    String name,
+    int qty,
+    double buy,
+    double sell,
+  ) async {
+    if (qty <= 0 || name.isEmpty) return 0;
+    final list = _cols['stock']!;
+    var i = id.isNotEmpty ? list.indexWhere((e) => e['id'] == id) : -1;
+    if (i < 0) {
+      i = list.indexWhere(
+        (e) =>
+            ((e['name'] as String?) ?? '').trim().toLowerCase() ==
+            name.trim().toLowerCase(),
+      );
+    }
+    if (i >= 0) {
+      await adjustStock(list[i]['id'] as String, qty);
+      return qty;
+    }
+    final rowId = id.isNotEmpty ? id : newId('stock');
+    _deletedIds.remove(rowId);
+    profile['deletedIds'] = _deletedIds.toList();
+    final row = <String, dynamic>{
+      'id': rowId,
+      'name': name,
+      'brand': '',
+      'cat': 'Other',
+      'desc': 'Returned — re-created on delete',
+      'buy': buy,
+      'sell': sell,
+      'qty': qty,
+      'imei': '',
+      'code': '',
+    };
+    _cols['stock']!.add(row);
+    notifyListeners();
+    if (_online) {
+      await _trackedWrite(
+        () => _ref('stock').doc(rowId).set(_firestoreSafe(row)),
+      );
+    }
+    return qty;
+  }
+
+  /// Customer return: put a deleted product sale's sold qty back into
+  /// Stock (see [_saleStockCandidates] / [_restoreStockQty]).
+  Future<int> _restoreSaleStock(
+    Map<String, dynamic> sale,
+    Map<String, dynamic>? inv,
+  ) async {
+    var restored = 0;
+    for (final c in _saleStockCandidates(sale, inv)) {
+      restored += await _restoreStockQty(c.id, c.name, c.qty, c.buy, c.sell);
+    }
+    return restored;
+  }
+
   /// Deletes a record AND all its ledger rows (by ref / recordId /
   /// invoiceNo) AND reverses stock qty / Balance Due / customer spent
   /// where relevant, then notifies. Deleting a Customer / Stock item /
@@ -2728,13 +3223,14 @@ class ShopStore extends ChangeNotifier {
           final inv = _findInvoice(id);
           if (inv == null) break;
           final number = (inv['number'] as String?) ?? (inv['id'] as String);
-          final lines = (inv['lines'] as List?) ?? [];
-          for (final l in lines) {
-            final lm = Map<String, dynamic>.from(l as Map);
-            if (lm['kind'] == 'product' && lm['productId'] != null) {
-              await adjustStock(
-                lm['productId'] as String,
-                (lm['qty'] as num?)?.toInt() ?? 1,
+          for (final l in _invLines(inv)) {
+            if (l['kind'] == 'product') {
+              await _restoreStockQty(
+                (l['productId'] as String?) ?? '',
+                (l['name'] as String?) ?? '',
+                (l['qty'] as num?)?.toInt() ?? 1,
+                0,
+                _num(l, 'price'),
               );
             }
           }
@@ -2776,25 +3272,28 @@ class ShopStore extends ChangeNotifier {
         {
           final sale = _byId('sales', id);
           if (sale == null) break;
-          final hasInvoice =
-              ((sale['invoice'] as String?) ?? '').isNotEmpty ||
-              ((sale['invoiceNo'] as String?) ?? '').isNotEmpty;
-          if (hasInvoice) {
-            // Money stays with the invoice (it still charges the
-            // customer); only the history row goes.
-            await rm('sales', id);
-            break;
+          final type = (sale['type'] as String?) ?? '';
+          // v1.1.0+9: deleting an invoice-linked sale reverses ITS share
+          // of the invoice's money (the old code left the money on the
+          // invoice and only removed the history row — the Rs 1,000
+          // "lock" custom sale kept its Cash/Profit after delete).
+          final invNo = ((sale['invoiceNo'] as String?) ?? '').isNotEmpty
+              ? ((sale['invoiceNo'] as String?) ?? '')
+              : ((sale['invoice'] as String?) ?? '');
+          final inv = invNo.isNotEmpty
+              ? _findInvoice(invNo)
+              : _findInvoiceForSale(sale);
+          if (inv != null) {
+            await _reverseInvoiceLineShare(inv, sale);
           }
           await rmLedgerWhere(
             (t) =>
-                (t['recordId'] as String?) == id || (t['ref'] as String?) == id,
+                (t['recordId'] as String?) == id ||
+                (t['ref'] as String?) == id ||
+                (t['ref'] as String?) == 'SL-$id',
           );
-          final type = (sale['type'] as String?) ?? '';
-          if (type == 'product' && sale['productId'] != null) {
-            await adjustStock(
-              sale['productId'] as String,
-              (sale['qty'] as num?)?.toInt() ?? 1,
-            );
+          if (type == 'product') {
+            await _restoreSaleStock(sale, inv);
           }
           final printJobId = (sale['printJobId'] as String?) ?? '';
           if (printJobId.isNotEmpty) {
@@ -3026,11 +3525,10 @@ class ShopStore extends ChangeNotifier {
       var online = 0.0;
       var profit = 0.0;
       for (final t in rows) {
-        cash -= _num(t, 'cashDelta');
-        load -= _deltaMap(t['loadDelta']).values.fold(0.0, (a, v) => a + v);
-        online -= _deltaMap(t['accountDelta']).values
-            .fold(0.0, (a, v) => a + v);
-        profit -= _num(t, 'profitDelta');
+        cash -= _txnCash(t);
+        load -= _txnLoadBy(t).values.fold(0.0, (a, v) => a + v);
+        online -= _txnAcctBy(t).values.fold(0.0, (a, v) => a + v);
+        profit -= _txnProfit(t);
       }
       final total = cash + load + online;
       final parts = <String>[
@@ -3077,10 +3575,9 @@ class ShopStore extends ChangeNotifier {
               .where((t) => (t['invoiceNo'] as String?) == number)
               .length;
           var stockBack = 0;
-          for (final l in (inv['lines'] as List?) ?? []) {
-            final lm = Map<String, dynamic>.from(l as Map);
-            if (lm['kind'] == 'product') {
-              stockBack += (lm['qty'] as num?)?.toInt() ?? 0;
+          for (final l in _invLines(inv)) {
+            if (l['kind'] == 'product') {
+              stockBack += (l['qty'] as num?)?.toInt() ?? 0;
             }
           }
           final parts = <String>[];
@@ -3097,30 +3594,77 @@ class ShopStore extends ChangeNotifier {
         {
           final sale = _byId('sales', id);
           if (sale == null) return 'Sale not found.$undo';
-          final hasInvoice =
-              ((sale['invoice'] as String?) ?? '').isNotEmpty ||
-              ((sale['invoiceNo'] as String?) ?? '').isNotEmpty;
-          if (hasInvoice) {
-            return 'Only the history row goes — the money stays on invoice '
-                '${(sale['invoice'] as String?) ?? (sale['invoiceNo'] as String?) ?? ''}.'
-                '$undo';
+          final type = (sale['type'] as String?) ?? '';
+          final invNo = ((sale['invoiceNo'] as String?) ?? '').isNotEmpty
+              ? ((sale['invoiceNo'] as String?) ?? '')
+              : ((sale['invoice'] as String?) ?? '');
+          final inv = invNo.isNotEmpty
+              ? _findInvoice(invNo)
+              : _findInvoiceForSale(sale);
+          // The money that goes: the sale's share of its invoice group
+          // rows (scaled by line/group total) plus its direct rows.
+          var share = 1.0;
+          final cat = _saleLedgerCat(type);
+          List<Map<String, dynamic>> groupRows = [];
+          if (inv != null && cat.isNotEmpty) {
+            final number =
+                (inv['number'] as String?) ?? (inv['id'] as String?) ?? '';
+            final lines = _invLines(inv);
+            final groupTotal = lines
+                .where(
+                  (l) => _saleLedgerCat((l['kind'] as String?) ?? '') == cat,
+                )
+                .fold(0.0, (a, l) => a + _num(l, 'total'));
+            if (groupTotal > 0) {
+              share = (_num(sale, 'amount') / groupTotal).clamp(0.0, 1.0);
+            }
+            groupRows = moneyTxns
+                .where(
+                  (t) =>
+                      (t['invoiceNo'] as String?) == number &&
+                      (t['cat'] as String?) == cat &&
+                      (t['kind'] as String?) == 'sale',
+                )
+                .map((t) {
+                  final m = Map<String, dynamic>.from(t);
+                  m['cashDelta'] = roundMoney(_txnCash(t) * share);
+                  m['cash'] = m['cashDelta'];
+                  m['profitDelta'] = roundMoney(_txnProfit(t) * share);
+                  m['profit'] = m['profitDelta'];
+                  m['amount'] = roundMoney(_num(t, 'amount') * share);
+                  m['udhar'] = roundMoney(_num(t, 'udhar') * share);
+                  m['loadDelta'] = {
+                    for (final e in _txnLoadBy(t).entries)
+                      e.key: roundMoney(e.value * share),
+                  };
+                  m['accountDelta'] = {
+                    for (final e in _txnAcctBy(t).entries)
+                      e.key: roundMoney(e.value * share),
+                  };
+                  return m;
+                })
+                .toList();
           }
-          final rows = moneyTxns.where(
+          final directRows = moneyTxns.where(
             (t) =>
                 (t['recordId'] as String?) == id ||
                 (t['ref'] as String?) == id ||
+                (t['ref'] as String?) == 'SL-$id' ||
                 (t['ref'] as String?) ==
                     'PRT-${(sale['printJobId'] as String?) ?? ''}' ||
                 (t['ref'] as String?) ==
                     'SELL-${(sale['loadTxnId'] as String?) ?? ''}',
           );
           final parts = <String>[];
-          final m = moneyParts(rows);
-          if (m.isNotEmpty) parts.add(m);
-          if ((sale['type'] as String?) == 'product' &&
-              sale['productId'] != null) {
-            parts.add('Stock +${(sale['qty'] as num?)?.toInt() ?? 1} back.');
+          if (type == 'product') {
+            final back = _saleStockCandidates(
+              sale,
+              inv,
+            ).fold(0, (a, c) => a + c.qty);
+            if (back > 0) parts.add('Stock +$back back.');
           }
+          final m = moneyParts([...groupRows, ...directRows]);
+          if (m.isNotEmpty) parts.add(m);
           if (((sale['orderId'] as String?) ?? '').isNotEmpty) {
             parts.add('The order stays Completed.');
           }
@@ -3387,7 +3931,7 @@ class ShopStore extends ChangeNotifier {
   /// when it carries no turnover (e.g. a bare bonus leg).
   static double _rowAmount(Map<String, dynamic> t) {
     final a = _num(t, 'amount');
-    return a != 0 ? a : _num(t, 'profitDelta');
+    return a != 0 ? a : _txnProfit(t);
   }
 
   /// Fuzzy signature of an unlinked ledger row — the pool of records
@@ -4113,13 +4657,10 @@ class ShopStore extends ChangeNotifier {
     for (final inv in col('invoices')) {
       final number = (inv['number'] as String?) ?? (inv['id'] as String?) ?? '';
       if (number.startsWith('QS-')) continue;
-      final lines = (inv['lines'] as List?) ?? [];
+      final lines = _invLines(inv);
       double groupTotal(String kind) => lines
-          .where((l) => Map<String, dynamic>.from(l as Map)['kind'] == kind)
-          .fold(
-            0.0,
-            (a, l) => a + _num(Map<String, dynamic>.from(l as Map), 'total'),
-          );
+          .where((l) => (l['kind'] as String?) == kind)
+          .fold(0.0, (a, l) => a + _num(l, 'total'));
       // A 'custom' line counts in the 'sales' group too (see
       // createInvoice): money + profit, no stock, no order.
       final prodTotal = groupTotal('product') + groupTotal('custom');
@@ -4149,6 +4690,36 @@ class ShopStore extends ChangeNotifier {
       final alloc = allocPaid(groups, paid);
       for (final a in alloc) {
         if (a.total <= 0) continue;
+        // v1.1.0+9: never backfill money for a line the user deleted.
+        // The backfill only repairs rows lost another way, so it fires
+        // only when the invoice's surviving sale records still cover
+        // the group total — a deleted line leaves the group short, and
+        // the money must stay deleted. (A Pending service order is the
+        // one exception: its advance is real money with no sale yet.)
+        final coverKinds = a.cat == 'sales'
+            ? ['product', 'custom']
+            : a.cat == 'services'
+            ? ['service']
+            : a.cat == 'printing'
+            ? ['printing']
+            : <String>[];
+        final covered = col('sales')
+            .where(
+              (s) =>
+                  (s['invoice'] as String?) == number &&
+                  coverKinds.contains((s['type'] as String?) ?? ''),
+            )
+            .fold(0.0, (acc, s) => acc + _num(s, 'amount'));
+        final hasPendingOrder =
+            a.cat == 'services' &&
+            col('orders').any(
+              (o) =>
+                  o['status'] != 'Completed' &&
+                  (o['customer'] as String?) == inv['customer'] &&
+                  (o['date'] as String?) == inv['date'] &&
+                  (_num(o, 'total') - svcTotal).abs() < 0.01,
+            );
+        if (!hasPendingOrder && covered + 0.01 < a.total) continue;
         if (moneyTxns.any(
           (t) =>
               (t['invoiceNo'] as String?) == number &&

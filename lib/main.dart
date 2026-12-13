@@ -490,13 +490,15 @@ class _ShopShellState extends State<ShopShell> {
 
   /// Honest sync-status pill: Synced (green) only after a real Firestore
   /// read/write, Offline (orange) in demo / Firebase-not-ready mode,
-  /// Failed (red) after a sync error. Tap retries a real Firestore read.
+  /// Failed (red) after a sync error, Saving… (blue) while a write is
+  /// still in flight (v1.1.0+9). Tap retries a real Firestore read.
   Widget _syncPill() {
     final status = _store.syncStatus;
     final (label, color, icon) = switch (status) {
       SyncStatus.synced => ('Synced', ShopTheme.green, Icons.cloud_done),
       SyncStatus.offline => ('Offline', ShopTheme.orange, Icons.cloud_off),
       SyncStatus.failed => ('Sync failed', Colors.red, Icons.cloud_off),
+      SyncStatus.saving => ('Saving…', Colors.blue, Icons.cloud_upload),
     };
     return Padding(
       padding: const EdgeInsets.only(right: 4),

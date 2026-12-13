@@ -161,15 +161,18 @@ AuthGateTarget resolveAuthGateTarget({
 
 /// Honest sync state for the AppBar pill. "Synced" is only ever shown after
 /// a real successful Firestore read/write — offline/demo never fakes it.
-enum SyncStatus { synced, offline, failed }
+/// "Saving…" shows while a Firestore write is in flight (v1.1.0+9).
+enum SyncStatus { synced, offline, failed, saving }
 
 SyncStatus syncStatusFor({
   required bool demo,
   required bool firebaseReady,
   required bool everSynced,
   required bool lastSyncFailed,
+  int pendingWrites = 0,
 }) {
   if (demo || !firebaseReady) return SyncStatus.offline;
+  if (pendingWrites > 0) return SyncStatus.saving;
   if (lastSyncFailed) return SyncStatus.failed;
   if (everSynced) return SyncStatus.synced;
   return SyncStatus.offline;
