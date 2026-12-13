@@ -25,6 +25,14 @@ void main() {
     await tester.pumpWidget(wrap(store, const LoadPage()));
     await tester.pump();
     expect(find.text('Buy Load'), findsWidgets); // title + button
+    // v16.1e fix 10a added amount chips above, so the Sell Load
+    // heading sits below the fold on first pump — scroll to it first.
+    await tester.scrollUntilVisible(
+      find.text('Sell Load — end of day, ONE entry'),
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pump();
     expect(find.text('Sell Load — end of day, ONE entry'), findsOneWidget);
     expect(find.text('Zong'), findsWidgets);
     expect(find.textContaining('Showing: Today'), findsOneWidget);

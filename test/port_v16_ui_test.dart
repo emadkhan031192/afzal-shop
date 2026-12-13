@@ -145,7 +145,9 @@ void main() {
   ) async {
     final store = await demoStore();
     // Give Zong load first, so the "left" figure is real: buy 5000
-    // for 5120, then sell 2500 / 200 → 2820 left.
+    // for 5120, then sell 2500 / 200 → 2820 left. Fix 5 (v16.1e):
+    // Buy Load refuses Cash below zero — seed cash first.
+    await store.setCashOpening(9800);
     await store.buyLoad(company: 'Zong', invested: 5000, worth: 5120);
     expect(store.loadBalance('Zong'), 5120);
     await tester.pumpWidget(wrapStore(store, InvoicePage(store: store)));
@@ -380,6 +382,10 @@ void main() {
     // (Total is 0 here, so Secondary is −15000).
     expect(store.secondaryTotal(), -15000);
     final id = store.monthlyShopExpenses.first['id'] as String;
+    // Fix 5 (v16.1e): Mark Paid from Cash refuses Cash below zero —
+    // seed the shop's cash first (after the -15000 check above, so
+    // that assertion still sees Total 0).
+    await store.setCashOpening(20000);
     await store.markMonthlyPaid(id, pocket: 'Cash');
     expect(store.monthlyPaidCount(monthKey), (paid: 1, total: 1));
     expect(store.unpaidMonthlyShopExpenses(monthKey), 0);

@@ -1664,8 +1664,8 @@ class ShopStore extends ChangeNotifier {
     final bal = cashBalance;
     if (bal + 0.005 < amount) {
       throw StateError(
-        'Not enough in Cash — you have Rs ${bal.toStringAsFixed(0)}, '
-        'you tried Rs ${amount.toStringAsFixed(0)}.',
+        'Not enough in Cash — you have ${rs(bal)}, '
+        'you tried ${rs(amount)}.',
       );
     }
   }
@@ -3819,16 +3819,24 @@ class ShopStore extends ChangeNotifier {
               final jobAmt = _num(job, 'amount') != 0
                   ? _num(job, 'amount')
                   : _num(job, 'total');
-              await _reverseInvoiceLineShare(inv, {
-                'type': 'printing',
-                'desc':
-                    (job['desc'] as String?) ?? (job['ptype'] as String?) ?? '',
-                'amount': jobAmt,
-              });
-              // The invoice line also created a Pending order + to-do
-              // for this job — remove those with it.
               final jobName =
                   (job['desc'] as String?) ?? (job['ptype'] as String?) ?? '';
+              await _reverseInvoiceLineShare(inv, {
+                'type': 'printing',
+                'desc': jobName,
+                'amount': jobAmt,
+              });
+              // The invoice line also created a sales row for this
+              // print (same invoice + service) — remove it with the
+              // line, or the sale lingers after its bill is gone.
+              await rmSalesWhere(
+                (s) =>
+                    (s['invoiceNo'] as String?) == jobInvNo &&
+                    (s['type'] as String?) == 'printing' &&
+                    ((s['desc'] as String?) ?? '') == jobName,
+              );
+              // The invoice line also created a Pending order + to-do
+              // for this job — remove those with it.
               for (final o in List.of(
                 col('orders').where(
                   (o) =>

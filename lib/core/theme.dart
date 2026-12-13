@@ -90,13 +90,15 @@ class Ui {
 
   static String todayKey() => pkDateKeyOf();
 
-  /// 12-hour PKT clock, e.g. '12:03 AM', '02:30 PM'.
+  /// 12-hour PKT clock, e.g. '12:03 AM', '02:30 PM' (2-digit hour,
+  /// like the web's Intl hour:'2-digit').
   static String pkTimeStr([DateTime? instant]) {
     final p = (instant ?? DateTime.now()).toUtc().add(_pktOffset);
     final h12 = p.hour % 12 == 0 ? 12 : p.hour % 12;
+    final hh = h12.toString().padLeft(2, '0');
     final mm = p.minute.toString().padLeft(2, '0');
     final ap = p.hour < 12 ? 'AM' : 'PM';
-    return '$h12:$mm $ap';
+    return '$hh:$mm $ap';
   }
 
   /// PKT time of a saved epoch-ms timestamp (a sale's own time), or ''
@@ -107,9 +109,11 @@ class Ui {
   }
 
   /// '13 Dec 2026 · 12:03 AM' — date + current PKT time (v16.1d).
+  /// pkTimeStr shifts its argument itself, so pass the original
+  /// instant — passing the already-shifted `p` would add +5h twice.
   static String pkDateTimeLabel([DateTime? instant]) {
     final p = (instant ?? DateTime.now()).toUtc().add(_pktOffset);
-    return '${displayDate(dateKeyOf(p))} · ${pkTimeStr(p)}';
+    return '${displayDate(dateKeyOf(p))} · ${pkTimeStr(instant)}';
   }
 
   /// '2026-12-10' → DateTime (falls back to today on bad input).

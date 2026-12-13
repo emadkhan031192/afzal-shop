@@ -20,13 +20,16 @@ void main() {
 
     test('Buy Load effects (store): Cash -Invested, load +Worth', () async {
       final store = await demoStore();
+      // Fix 5 (v16.1e): Buy Load refuses Cash below zero — seed cash
+      // first, as the shop would have it.
+      await store.setCashOpening(9800);
       final bonus = await store.buyLoad(
         company: 'Zong',
         invested: 5000,
         worth: 5120,
       );
       expect(bonus, 120);
-      expect(store.cashBalance, -5000);
+      expect(store.cashBalance, 9800 - 5000);
       expect(store.loadBalance('Zong'), 5120);
       expect(store.loadBalance('Jazz'), 0);
     });
@@ -77,6 +80,7 @@ void main() {
       expect(error, contains('Nothing was saved'));
 
       final store = await demoStore();
+      await store.setCashOpening(9800);
       await store.buyLoad(company: 'Zong', invested: 5000, worth: 5120);
       final err = await store.sellLoadDay(
         given: 2500,
@@ -88,7 +92,7 @@ void main() {
       expect(err, isNotNull);
       // Nothing moved: balances unchanged, no sale recorded.
       expect(store.loadBalance('Zong'), 5120);
-      expect(store.cashBalance, -5000);
+      expect(store.cashBalance, 9800 - 5000);
       expect(store.col('sales').where((s) => s['type'] == 'load'), isEmpty);
       expect(store.col('loadTxns').where((t) => t['kind'] == 'sell'), isEmpty);
     });
@@ -107,6 +111,7 @@ void main() {
 
     test('valid end-of-day sale (store): load -Deducted, Cash +Cash, Profit +Commission', () async {
       final store = await demoStore();
+      await store.setCashOpening(9800);
       await store.buyLoad(company: 'Zong', invested: 5000, worth: 5120);
       final err = await store.sellLoadDay(
         given: 2500,
@@ -117,7 +122,7 @@ void main() {
       );
       expect(err, isNull);
       expect(store.loadBalance('Zong'), 5120 - 2300);
-      expect(store.cashBalance, -5000 + 2500);
+      expect(store.cashBalance, 9800 - 5000 + 2500);
       // Earned = buy bonus 120 + sell commission 200 (one ledger).
       expect(store.todayEarned(), 320);
     });
@@ -159,6 +164,7 @@ void main() {
     test('sellLoadSimple (store): load -2300, Cash +2500, Profit +200, '
         'history keeps given/deducted/cash', () async {
       final store = await demoStore();
+      await store.setCashOpening(9800);
       await store.buyLoad(company: 'Zong', invested: 5000, worth: 5120);
       final err = await store.sellLoadSimple(
         company: 'Zong',
@@ -167,7 +173,7 @@ void main() {
       );
       expect(err, isNull);
       expect(store.loadBalance('Zong'), 2820); // 5120 - 2300
-      expect(store.cashBalance, -5000 + 2500);
+      expect(store.cashBalance, 9800 - 5000 + 2500);
       // Earned = buy bonus 120 + sell commission 200 (one ledger).
       expect(store.todayEarned(), 320);
       final txn = store.col('loadTxns').firstWhere((t) => t['kind'] == 'sell');
@@ -186,6 +192,7 @@ void main() {
       'sellLoadSimple refuses Commission > Sold and saves nothing',
       () async {
         final store = await demoStore();
+        await store.setCashOpening(9800);
         await store.buyLoad(company: 'Zong', invested: 5000, worth: 5120);
         final err = await store.sellLoadSimple(
           company: 'Zong',
@@ -194,7 +201,7 @@ void main() {
         );
         expect(err, 'Commission cannot be more than Load Sold');
         expect(store.loadBalance('Zong'), 5120);
-        expect(store.cashBalance, -5000);
+        expect(store.cashBalance, 9800 - 5000);
         expect(store.col('sales').where((s) => s['type'] == 'load'), isEmpty);
         expect(
           store.col('loadTxns').where((t) => t['kind'] == 'sell'),
@@ -262,6 +269,9 @@ void main() {
   group('Online accounts', () {
     test('Send Rs 1000 Easypaisa: only Easypaisa -1000, Cash +1010', () async {
       final store = await demoStore();
+      // Fix 5 (v16.1e): the deposit's cash leg refuses Cash below
+      // zero — seed cash first, as the shop would have it.
+      await store.setCashOpening(9800);
       await store.recordOnlineTxn(
         account: 'Easypaisa',
         kind: 'deposit',
@@ -278,11 +288,12 @@ void main() {
       expect(store.onlineBalance('JazzCash'), 0);
       expect(store.onlineBalance('UBL'), 0);
       expect(store.onlineBalance('Bank of Khyber'), 0);
-      expect(store.cashBalance, -5000 + 1010);
+      expect(store.cashBalance, 9800 - 5000 + 1010);
     });
 
     test('Withdraw direction: account +Amount, Cash -(Amount-Fee)', () async {
       final store = await demoStore();
+      await store.setCashOpening(9800);
       await store.recordOnlineTxn(
         account: 'JazzCash',
         kind: 'deposit',
@@ -296,7 +307,7 @@ void main() {
       expect(fee, 20); // Rs 20 / 1000 withdraw
       expect(store.onlineBalance('JazzCash'), 6000);
       // Shop hands the customer 1000 - 20 fee = 980 cash (keeps the fee).
-      expect(store.cashBalance, -5000 - 980);
+      expect(store.cashBalance, 9800 - 5000 - 980);
       expect(store.onlineBalance('Easypaisa'), 0);
     });
 
@@ -468,6 +479,10 @@ void main() {
     test('closeDay (store): saves once, never overwrites balances, closing '
         'cash becomes tomorrow\'s opening', () async {
       final store = await demoStore();
+      // Fix 5 (v16.1e): Buy Load + the deposit refuse Cash below zero.
+      // Seed with Cash In (a today ledger row) so today's opening
+      // stays 0 while the shop has cash to move.
+      await store.addCashIn(source: 'Opening', amount: 9800);
       await store.buyLoad(company: 'Zong', invested: 5000, worth: 5120);
       await store.sellLoadDay(
         given: 2500,

@@ -157,6 +157,9 @@ void main() {
       'setOnlineBalance replaces (not adds) and posts no ledger row',
       () async {
         final store = await demoStore();
+        // Fix 5 (v16.1e): the deposit's cash leg refuses Cash below
+        // zero — seed cash first, as the shop would have it.
+        await store.setCashOpening(9800);
         await store.recordOnlineTxn(
           account: 'Easypaisa',
           kind: 'deposit',
@@ -290,6 +293,7 @@ void main() {
       'recharge line posts load_sell: Load down, Cash up by paid share',
       () async {
         final store = await demoStore();
+        await store.setCashOpening(9800);
         await store.buyLoad(company: 'Jazz', invested: 5000, worth: 5120);
         final number = await store.createInvoice(
           lines: [
@@ -306,7 +310,7 @@ void main() {
         expect(number, startsWith('INV-'));
         // Commission 10 (Rs 10/1000): Load down by 990, Cash up by 1000.
         expect(store.loadBalance('Jazz'), 5120 - 990);
-        expect(store.cashBalance, -5000 + 1000);
+        expect(store.cashBalance, 9800 - 5000 + 1000);
         expect(store.todayEarned(), 120 + 10);
       },
     );
@@ -315,6 +319,7 @@ void main() {
       'recharge line half-paid: Cash up by paid share only, rest Udhar',
       () async {
         final store = await demoStore();
+        await store.setCashOpening(9800);
         await store.buyLoad(company: 'Jazz', invested: 5000, worth: 5120);
         await store.createInvoice(
           lines: [
@@ -331,7 +336,7 @@ void main() {
           phone: '03161185662',
         );
         expect(store.loadBalance('Jazz'), 5120 - 990);
-        expect(store.cashBalance, -5000 + 400);
+        expect(store.cashBalance, 9800 - 5000 + 400);
         final customer = store
             .col('customers')
             .firstWhere((c) => c['name'] == 'Ahmed');
@@ -513,6 +518,7 @@ void main() {
     test('deleting an invoice with online + recharge lines leaves no '
         'money behind (A16)', () async {
       final store = await demoStore();
+      await store.setCashOpening(9800);
       await store.setOnlineBalance('Easypaisa', 5000);
       await store.buyLoad(company: 'Jazz', invested: 5000, worth: 5120);
       final number = await store.createInvoice(
@@ -541,7 +547,7 @@ void main() {
       await store.deleteRecord('invoices', number);
       expect(store.onlineBalance('Easypaisa'), 5000);
       expect(store.loadBalance('Jazz'), 5120);
-      expect(store.cashBalance, -5000);
+      expect(store.cashBalance, 9800 - 5000);
       expect(store.col('moneyTxns').length, 1); // only the buy row
       // And the self-heal must NOT resurrect the deleted invoice money.
       final res = await store.moneySelfHeal();
