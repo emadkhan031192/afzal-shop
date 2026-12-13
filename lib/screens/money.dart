@@ -231,8 +231,6 @@ class _LoadPageState extends State<LoadPage> {
                 ),
               ],
             ),
-            const SizedBox(height: 8),
-            Ui.amountChips(_invested, onPick: () => setState(() {})),
             if (preview != null)
               Padding(
                 padding: const EdgeInsets.only(top: 8),

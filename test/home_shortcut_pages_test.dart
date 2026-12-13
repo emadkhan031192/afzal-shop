@@ -131,14 +131,6 @@ void main() {
     // own 'Load' tile (the last match).
     await tester.tap(find.widgetWithText(ListTile, 'Load').last);
     await tester.pumpAndSettle();
-    // v16.1e fix 10a added amount chips above, so the Sell Load
-    // heading sits below the fold on first pump — scroll to it first.
-    await tester.scrollUntilVisible(
-      find.text('Sell Load — end of day, ONE entry'),
-      300,
-      scrollable: find.byType(Scrollable).last,
-    );
-    await tester.pumpAndSettle();
     expect(find.text('Sell Load — end of day, ONE entry'), findsWidgets);
   });
 
@@ -262,14 +254,6 @@ void main() {
   testWidgets('Dashboard Load button opens LoadPage', (tester) async {
     await pumpShell(tester);
     await tester.tap(find.widgetWithText(FilledButton, 'Load'));
-    await tester.pumpAndSettle();
-    // v16.1e fix 10a added amount chips above, so the Sell Load
-    // heading sits below the fold on first pump — scroll to it first.
-    await tester.scrollUntilVisible(
-      find.text('Sell Load — end of day, ONE entry'),
-      300,
-      scrollable: find.byType(Scrollable).last,
-    );
     await tester.pumpAndSettle();
     expect(find.text('Sell Load — end of day, ONE entry'), findsWidgets);
   });
