@@ -116,6 +116,16 @@ class ShopStore extends ChangeNotifier {
   Future<bool> retrySync() async {
     if (!_online) return false;
     try {
+      // Fix 3: a pending offline restore wins — push it BEFORE the
+      // load, or the server snapshot would wipe the restored rows.
+      if (restorePending) {
+        final pushed = await _pushAllToFirestore().timeout(
+          const Duration(seconds: 20),
+          onTimeout: () => false,
+        );
+        profile['restorePending'] = !pushed;
+        await _saveProfileDoc();
+      }
       await _loadFromFirestore();
       // A re-applied snapshot can bring back stale rows; heal on the
       // spot so deleted/cleared data cannot reappear after a retry.
@@ -269,8 +279,20 @@ class ShopStore extends ChangeNotifier {
     if (loadedOk) {
       // One-time migration: legacy stored balances become base openings.
       await _migrateLegacyBalances();
+      // One-time migration: the single fee store (fix 4).
+      _migrateFeeRatesOnce();
       // Prune orphans, backfill missing rows, recompute.
       await moneySelfHeal();
+      // Fix 3: an offline restore wins on the next sign-in — push it
+      // now, while the restored rows are still in memory.
+      if (restorePending && _online) {
+        final pushed = await _pushAllToFirestore().timeout(
+          const Duration(seconds: 20),
+          onTimeout: () => false,
+        );
+        profile['restorePending'] = !pushed;
+        await _saveProfileDoc();
+      }
       // Real printing price list (never duplicates, fixes Scanning).
       await ensurePrintingServices();
     }
@@ -477,6 +499,10 @@ class ShopStore extends ChangeNotifier {
       'ledgerMigrated': true,
       'clearSeq': seq,
     };
+    // Fix 8: a clear resets the fee rates and printing rates too, so a
+    // fresh shop never inherits a stale rate.
+    etRates = {'send': 10.0, 'withdraw': 20.0};
+    printRates = {for (final t in kPrintTypes) t: 0.0};
     profile['monthlyShopExpenses'] = [];
     _clearSeq = seq;
     profile['clearSeq'] = seq;
@@ -489,7 +515,11 @@ class ShopStore extends ChangeNotifier {
   /// snapshot taken before the clear can ever bring the data back. The
   /// four default online accounts are re-created empty (opening Rs 0)
   /// and the built-in Services List is kept (see [_applyClearLocal]).
-  Future<void> clearAllShopData() async {
+  /// Returns true only after the server wipe lands (fix 8) — when
+  /// online and the wipe fails, local data is left untouched and false
+  /// is returned, so nothing is lost silently. Offline, the local wipe
+  /// still happens and the clear sequence + tombstones sync later.
+  Future<bool> clearAllShopData() async {
     final idsByColl = <String, List<String>>{};
     final allIds = <String>{};
     for (final c in kCollections) {
@@ -504,22 +534,25 @@ class ShopStore extends ChangeNotifier {
       final id = (s['id'] as String?) ?? '';
       if (id.isNotEmpty) allIds.add(id);
     }
+    if (_online) {
+      try {
+        for (final entry in idsByColl.entries) {
+          await _deleteCollectionBatch(entry.key, entry.value).timeout(
+            const Duration(seconds: 30),
+            onTimeout: () {
+              throw TimeoutException('Clear All server wipe timed out');
+            },
+          );
+        }
+      } catch (_) {
+        lastSyncFailed = true;
+        return false;
+      }
+    }
     _tombstone(allIds);
     _clearSeq++;
     profile['clearSeq'] = _clearSeq;
     _applyClearLocal(_clearSeq);
-    if (_online) {
-      for (final entry in idsByColl.entries) {
-        for (final id in entry.value) {
-          try {
-            await _ref(entry.key).doc(id).delete();
-            _everSynced = true;
-          } catch (_) {
-            lastSyncFailed = true;
-          }
-        }
-      }
-    }
     for (final name in kDefaultOnlineAccounts) {
       await add('onlineAccounts', {
         'name': name,
@@ -531,6 +564,7 @@ class ShopStore extends ChangeNotifier {
     _refreshDerived();
     await _saveProfileDoc();
     notifyListeners();
+    return true;
   }
 
   Future<void> _saveProfileDoc() async {
@@ -664,6 +698,57 @@ class ShopStore extends ChangeNotifier {
     }
   }
 
+  /// Pushes a whole collection to Firestore in ONE batched commit per
+  /// chunk (fix 10b: one WriteBatch per collection push instead of N
+  /// sequential setDoc awaits; Firestore caps a batch at 500 ops, so
+  /// chunks are 450). Throws on failure — the caller decides what
+  /// "success" means. Does nothing offline.
+  Future<void> _pushCollectionBatch(
+    String coll,
+    List<Map<String, dynamic>> rows,
+  ) async {
+    if (!_online) return;
+    const chunk = 450;
+    for (var start = 0; start < rows.length; start += chunk) {
+      final batch = _db.batch();
+      for (final row in rows.skip(start).take(chunk)) {
+        final id = row['id'] as String? ?? newId(coll);
+        batch.set(_ref(coll).doc(id), _firestoreSafe(row));
+      }
+      _pendingWrites++;
+      notifyListeners();
+      try {
+        await batch.commit();
+        _everSynced = true;
+      } finally {
+        _pendingWrites--;
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Deletes a whole set of docs from Firestore in batched commits
+  /// (same 450-op chunks as [_pushCollectionBatch]). Throws on failure.
+  Future<void> _deleteCollectionBatch(String coll, List<String> ids) async {
+    if (!_online) return;
+    const chunk = 450;
+    for (var start = 0; start < ids.length; start += chunk) {
+      final batch = _db.batch();
+      for (final id in ids.skip(start).take(chunk)) {
+        batch.delete(_ref(coll).doc(id));
+      }
+      _pendingWrites++;
+      notifyListeners();
+      try {
+        await batch.commit();
+        _everSynced = true;
+      } finally {
+        _pendingWrites--;
+        notifyListeners();
+      }
+    }
+  }
+
   Map<String, dynamic> _firestoreSafe(Map<String, dynamic> m) {
     final out = <String, dynamic>{};
     m.forEach((k, v) {
@@ -706,6 +791,37 @@ class ShopStore extends ChangeNotifier {
   /// Search permanent customers by name or phone (from 2 letters).
   List<Map<String, dynamic>> findCustomers(String query) =>
       searchCustomers(col('customers'), query);
+
+  /// Price Check lookup (v1.1.0+10): finds the stock row for a scanned
+  /// code or a typed code/name. Exact code match first, then exact
+  /// name, then a single name-contains hit — otherwise null ("Not
+  /// found"). Reads the local store only, so it works offline; an empty
+  /// store simply finds nothing. The UI shows ONLY the row's name +
+  /// selling price — never buy price, stock qty or totals.
+  Map<String, dynamic>? findProductForPriceCheck(String query) {
+    final q = query.trim();
+    if (q.isEmpty) return null;
+    final upper = q.toUpperCase();
+    for (final p in col('stock')) {
+      if (((p['code'] as String?) ?? '').trim().toUpperCase() == upper) {
+        return p;
+      }
+    }
+    for (final p in col('stock')) {
+      if (((p['name'] as String?) ?? '').trim().toLowerCase() ==
+          q.toLowerCase()) {
+        return p;
+      }
+    }
+    final hits = col('stock')
+        .where(
+          (p) => ((p['name'] as String?) ?? '').toLowerCase().contains(
+            q.toLowerCase(),
+          ),
+        )
+        .toList();
+    return hits.length == 1 ? hits.first : null;
+  }
 
   /// Creates or updates a permanent customer, MERGED BY PHONE NUMBER:
   /// a sale for a phone that already exists updates that customer (name /
@@ -779,8 +895,17 @@ class ShopStore extends ChangeNotifier {
   /// Creates a sale unless one already exists for [orderId]
   /// (duplicate-sale guard). Posts its ledger row, so a standalone sale
   /// (Quick Sale, direct sale) moves money exactly once. Returns the sale
-  /// id, or null if blocked.
-  Future<String?> createSale(Map<String, dynamic> sale) async {
+  /// id, or null if blocked. [idempotencyKey] guards a double-tap on
+  /// Save (fix 6): the second call returns the first sale's id without
+  /// posting again.
+  Future<String?> createSale(
+    Map<String, dynamic> sale, {
+    String? idempotencyKey,
+  }) async {
+    if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
+      final existing = _saleSaveKeys[idempotencyKey];
+      if (existing != null) return existing;
+    }
     final orderId = sale['orderId'] as String? ?? '';
     if (!canCreateSaleForOrder(
       orderId,
@@ -789,7 +914,19 @@ class ShopStore extends ChangeNotifier {
       return null;
     }
     final id = await _addSaleRecord(sale);
-    await _postLedgerForSale({...sale, 'id': id});
+    if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
+      // Recorded before the ledger post below, so a second tap in the
+      // same frame returns this id instead of posting twice.
+      _saleSaveKeys[idempotencyKey] = id;
+    }
+    try {
+      await _postLedgerForSale({...sale, 'id': id});
+    } catch (e) {
+      if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
+        _saleSaveKeys.remove(idempotencyKey);
+      }
+      rethrow;
+    }
     return id;
   }
 
@@ -884,8 +1021,16 @@ class ShopStore extends ChangeNotifier {
           .where((s) => (s['date'] as String? ?? '').startsWith(month))
           .toList();
 
-  /// Today revenue (turnover) from the ledger (see [revenueOn]).
+  /// Today revenue — real sales only (see [revenueOn]).
   double todayRevenue() => revenueOn(Ui.todayKey());
+
+  /// Month revenue — real sales only, from the ledger.
+  double monthRevenue() => roundMoney(
+    moneyTxns
+        .where((t) => (t['date'] as String? ?? '').startsWith(Ui.monthKey()))
+        .where(_countsAsRevenue)
+        .fold(0.0, (a, t) => a + _num(t, 'amount')),
+  );
 
   /// Month profit from the ledger: every profit leg in the month.
   double monthProfit() => roundMoney(
@@ -894,13 +1039,65 @@ class ShopStore extends ChangeNotifier {
         .fold(0.0, (a, t) => a + _txnProfit(t)),
   );
 
-  /// Month turnover from the ledger (same revenue rule as [revenueOn]).
-  double monthTurnover() => roundMoney(
+  /// Ledger kinds that count as Turnover — money moved, not sales
+  /// (web v16.1e fix 9): Load + Online + Cash In.
+  static const kTurnoverKinds = {
+    'load_buy',
+    'load_sell',
+    'online_send',
+    'online_withdraw',
+    'online_deposit',
+    'cash_in',
+  };
+
+  /// True when a ledger row counts towards turnover on its date.
+  static bool _countsAsTurnover(Map<String, dynamic> row) =>
+      kTurnoverKinds.contains((row['kind'] as String?) ?? '');
+
+  /// Turnover on one date: Load + Online + Cash In moved (ledger
+  /// amounts). A Buy Load counts at its invested amount; only its
+  /// bonus counts as Earned.
+  double turnoverOn(String date) => roundMoney(
     moneyTxns
-        .where((t) => (t['date'] as String? ?? '').startsWith(Ui.monthKey()))
+        .where((t) => t['date'] == date)
+        .where(_countsAsTurnover)
+        .fold(0.0, (a, t) => a + _num(t, 'amount')),
+  );
+
+  /// Turnover in a month ('yyyy-MM').
+  double turnoverInMonth(String month) => roundMoney(
+    moneyTxns
+        .where((t) => (t['date'] as String? ?? '').startsWith(month))
+        .where(_countsAsTurnover)
+        .fold(0.0, (a, t) => a + _num(t, 'amount')),
+  );
+
+  /// Revenue in a date range (inclusive, 'yyyy-MM-dd') — real sales
+  /// only, from the ledger (web v16.1e fix 9).
+  double revenueInRange(String from, String to) => roundMoney(
+    moneyTxns
+        .where((t) {
+          final d = (t['date'] as String?) ?? '';
+          return d.compareTo(from) >= 0 && d.compareTo(to) <= 0;
+        })
         .where(_countsAsRevenue)
         .fold(0.0, (a, t) => a + _num(t, 'amount')),
   );
+
+  /// Turnover in a date range (inclusive) — Load + Online + Cash In
+  /// moved, from the ledger (web v16.1e fix 9).
+  double turnoverInRange(String from, String to) => roundMoney(
+    moneyTxns
+        .where((t) {
+          final d = (t['date'] as String?) ?? '';
+          return d.compareTo(from) >= 0 && d.compareTo(to) <= 0;
+        })
+        .where(_countsAsTurnover)
+        .fold(0.0, (a, t) => a + _num(t, 'amount')),
+  );
+
+  /// Month turnover from the ledger (Load + Online + Cash In moved).
+  double monthTurnover() => turnoverInMonth(Ui.monthKey());
 
   int pendingOrders() =>
       col('orders').where((o) => o['status'] != 'Completed').length;
@@ -924,10 +1121,10 @@ class ShopStore extends ChangeNotifier {
     }).toList();
   }
 
-  /// Revenue per day for the last 7 days (oldest first).
+  /// Revenue per day for the last 7 days (oldest first), PKT dates.
   List<({String label, double amount})> last7DaysRevenue() {
     final out = <({String label, double amount})>[];
-    final now = DateTime.now();
+    final now = Ui.nowPk();
     for (var d = 6; d >= 0; d--) {
       final day = now.subtract(Duration(days: d));
       final key =
@@ -1304,18 +1501,16 @@ class ShopStore extends ChangeNotifier {
     );
   }
 
-  /// True when a ledger row counts towards turnover ([revenueOn] /
-  /// [monthTurnover]). A completion row for an invoice-born order is
+  /// True when a ledger row counts towards Revenue (real sales only:
+  /// product / service / printing / custom — see [revenueOn]).
+  /// Load sells, online transfers and Cash In are money moved, not
+  /// sales — they count in Turnover ([turnoverOn]), never in Revenue
+  /// (web v16.1e fix 9). A completion row for an invoice-born order is
   /// skipped: the invoice row already counted the full charge, so
   /// counting the remainder again would double-count Total Spent.
   bool _countsAsRevenue(Map<String, dynamic> row) {
     final kind = (row['kind'] as String?) ?? '';
-    if (kind == 'sale' ||
-        kind == 'print' ||
-        kind == 'load_sell' ||
-        kind == 'online_send' ||
-        kind == 'online_withdraw' ||
-        kind == 'online_deposit') {
+    if (kind == 'sale' || kind == 'print') {
       return true;
     }
     if (kind == 'service') {
@@ -1462,6 +1657,61 @@ class ShopStore extends ChangeNotifier {
     }
   }
 
+  /// Cash floor (web v16.1e fix 5): refuses any spend that would drive
+  /// Cash in Shop below zero. Same message style as the online
+  /// rejection. Nothing is clamped, nothing is invented.
+  void _requireCash(double amount) {
+    final bal = cashBalance;
+    if (bal + 0.005 < amount) {
+      throw StateError(
+        'Not enough in Cash — you have Rs ${bal.toStringAsFixed(0)}, '
+        'you tried Rs ${amount.toStringAsFixed(0)}.',
+      );
+    }
+  }
+
+  // ---------- ONE fee store (web v16.1e fix 4) ----------
+  // [etRates] is the single store every online fee reads: the Online
+  // page form, Quick Sale and invoice lines. `money['onlineRates']` is
+  // kept only as a mirror for old builds — nothing in this app reads it.
+
+  /// Fee rate (Rs per Rs 1,000) for 'send' or 'withdraw'.
+  double etRateFor(String kind) {
+    final def = kind == 'withdraw' ? 20.0 : 10.0;
+    return (etRates[kind] as num?)?.toDouble() ?? def;
+  }
+
+  /// Saves new fee rates to the one store (and mirrors them for old
+  /// builds). Rates are never invented: defaults are send 10, withdraw
+  /// 20 per Rs 1,000.
+  Future<void> setEtRates({double? send, double? withdraw}) async {
+    if (send != null && send >= 0) etRates['send'] = roundMoney(send);
+    if (withdraw != null && withdraw >= 0) {
+      etRates['withdraw'] = roundMoney(withdraw);
+    }
+    money['onlineRates'] = Map<String, dynamic>.from(etRates);
+    await _saveProfileDoc();
+    notifyListeners();
+  }
+
+  /// One-time fee migration: a non-default `money['onlineRates']` pair
+  /// (set on the Online page / Settings before the stores were unified)
+  /// wins once over a still-default [etRates]; afterwards the mirror is
+  /// rewritten from [etRates] so the two can never disagree again.
+  void _migrateFeeRatesOnce() {
+    final legacy = (money['onlineRates'] as Map?) ?? {};
+    final legacySend = (legacy['send'] as num?)?.toDouble() ?? 10;
+    final legacyWithdraw = (legacy['withdraw'] as num?)?.toDouble() ?? 20;
+    final legacyChanged = legacySend != 10 || legacyWithdraw != 20;
+    final etChanged =
+        ((etRates['send'] as num?)?.toDouble() ?? 10) != 10 ||
+        ((etRates['withdraw'] as num?)?.toDouble() ?? 20) != 20;
+    if (legacyChanged && !etChanged) {
+      etRates = {'send': legacySend, 'withdraw': legacyWithdraw};
+    }
+    money['onlineRates'] = Map<String, dynamic>.from(etRates);
+  }
+
   /// One-time migration from the old stored balances: when the ledger is
   /// empty but stored balances are nonzero, the stored balances become
   /// the base openings ONCE (marked in money['ledgerMigrated'] so it
@@ -1507,6 +1757,9 @@ class ShopStore extends ChangeNotifier {
   }) async {
     if (invested <= 0) throw ArgumentError('Invested amount must be > 0.');
     if (worth < 0) throw ArgumentError('Worth received cannot be negative.');
+    // Cash floor (fix 5): a Buy Load is paid from Cash — refuse it
+    // when Cash cannot cover the investment.
+    _requireCash(invested);
     final result = buyLoadMath(invested: invested, worth: worth);
     final id = await add('loadTxns', {
       'kind': 'buy',
@@ -1678,15 +1931,16 @@ class ShopStore extends ChangeNotifier {
     String phone = '',
   }) async {
     if (amount <= 0) throw ArgumentError('Amount must be > 0.');
-    final rates = Map<String, dynamic>.from(
-      (money['onlineRates'] as Map?) ?? {'send': 10.0, 'withdraw': 20.0},
-    );
-    final rate = kind == 'withdraw'
-        ? (rates['withdraw'] as num?)?.toDouble() ?? 20
-        : (rates['send'] as num?)?.toDouble() ?? 10;
+    // ONE fee store (fix 4): the rate comes from etRates, never from a
+    // second store.
+    final rate = etRateFor(kind);
     final fee = kind == 'deposit' ? 0.0 : onlineFeeFor(amount, rate);
     if (kind == 'send') _requireOnlineFunds(account, amount);
     final effects = onlineTxnEffects(kind: kind, amount: amount, fee: fee);
+    // Cash floor (fix 5): a Withdraw hands cash out (amount − fee) and
+    // a Deposit moves cash into the account — refuse either when Cash
+    // cannot cover it. A Send brings cash in, so it never needs Cash.
+    if (effects.cashDelta < 0) _requireCash(-effects.cashDelta);
     final now = DateTime.now().millisecondsSinceEpoch;
     final id = await add('etxns', {
       'provider': account,
@@ -1766,6 +2020,8 @@ class ShopStore extends ChangeNotifier {
         (isOnlinePocket(pocket) ||
             col('onlineAccounts').any((a) => (a['name'] as String?) == pocket));
     if (isOnline) _requireOnlineFunds(pocket, amount);
+    // Cash floor (fix 5): a Cash expense must not drive Cash below zero.
+    if (isCash) _requireCash(amount);
     final id = await add('expenses', {
       'desc': desc,
       'category': category,
@@ -1969,6 +2225,18 @@ class ShopStore extends ChangeNotifier {
   /// lines create Pending orders + to-dos as before. Stock goes down per
   /// stock line; Balance Due up by (Total − Paid). Returns the invoice
   /// number. Throws when paid > total.
+  /// Idempotency keys for invoice saves (web v16.1e fix 6): a
+  /// double-tap on Save re-uses the same key and returns the first
+  /// invoice's number instead of posting twice. In-memory only — a
+  /// double-tap is one process, one form.
+  final Map<String, String> _invoiceSaveKeys = {};
+
+  /// Idempotency keys for standalone sale saves (fix 6, same rule).
+  final Map<String, String> _saleSaveKeys = {};
+
+  /// Creates a mixed invoice (see [_createInvoiceInner]). The
+  /// [idempotencyKey] guards a double-tap on Save: the second call
+  /// returns the first invoice's number without posting again.
   Future<String> createInvoice({
     required List<InvoiceLine> lines,
     required double paidNow,
@@ -1976,6 +2244,38 @@ class ShopStore extends ChangeNotifier {
     String customer = '',
     String phone = '',
     String address = '',
+    String? idempotencyKey,
+  }) async {
+    if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
+      final existing = _invoiceSaveKeys[idempotencyKey];
+      if (existing != null) return existing;
+    }
+    try {
+      return await _createInvoiceInner(
+        lines: lines,
+        paidNow: paidNow,
+        pocket: pocket,
+        customer: customer,
+        phone: phone,
+        address: address,
+        idempotencyKey: idempotencyKey,
+      );
+    } catch (e) {
+      if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
+        _invoiceSaveKeys.remove(idempotencyKey);
+      }
+      rethrow;
+    }
+  }
+
+  Future<String> _createInvoiceInner({
+    required List<InvoiceLine> lines,
+    required double paidNow,
+    required String pocket,
+    String customer = '',
+    String phone = '',
+    String address = '',
+    String? idempotencyKey,
   }) async {
     if (lines.isEmpty) throw ArgumentError('Invoice has no lines.');
     final totals = invoiceTotals(lines, paidNow);
@@ -1992,10 +2292,95 @@ class ShopStore extends ChangeNotifier {
       final txnAmt = line.txnAmount ?? line.price;
       _requireOnlineFunds(provider, txnAmt);
     }
+    // Groups for the Paid-now split (proportional to group totals).
+    // A 'custom' line is a free-text invoice-only line: it counts in the
+    // 'sales' group (money + profit, no stock, no order, no service
+    // created) exactly like the web v16b port. Computed BEFORE any
+    // write, so the cash-floor check below sees the whole invoice.
+    double sumKind(String kind) =>
+        lines.where((l) => l.kind == kind).fold(0.0, (a, l) => a + l.total);
+    final prodTotal = sumKind('product') + sumKind('custom');
+    final prodProfit = lines
+        .where((l) => l.kind == 'product' || l.kind == 'custom')
+        .fold(0.0, (a, l) => a + l.total); // no buy cost stored: margin = price
+    final svcTotal = sumKind('service');
+    final printTotal = sumKind('printing');
+    final onlineFeeTotal = lines
+        .where((l) => l.kind == 'online')
+        .fold(0.0, (a, l) => a + (l.txnAmount != null ? l.price : l.total));
+    final rchTotal = sumKind('recharge');
+    final rchCommTotal = lines
+        .where((l) => l.kind == 'recharge')
+        .fold(0.0, (a, l) => a + rechargeCommissionFor(l.total));
+    final groups = <({String cat, double total, double profit})>[];
+    if (prodTotal > 0) {
+      groups.add((cat: 'sales', total: prodTotal, profit: prodProfit));
+    }
+    if (svcTotal > 0) {
+      groups.add((cat: 'services', total: svcTotal, profit: svcTotal));
+    }
+    if (printTotal > 0) {
+      groups.add((cat: 'printing', total: printTotal, profit: printTotal));
+    }
+    if (onlineFeeTotal > 0) {
+      groups.add((
+        cat: 'online',
+        total: onlineFeeTotal,
+        profit: onlineFeeTotal,
+      ));
+    }
+    if (rchTotal > 0) {
+      groups.add((cat: 'load', total: rchTotal, profit: rchCommTotal));
+    }
+    final alloc = allocPaid(groups, paidNow);
+    double allocPaidFor(String cat) =>
+        alloc.where((a) => a.cat == cat).firstOrNull?.paid ?? 0;
+    final isCashPocket = pocket == 'Cash';
+    // Cash floor (fix 5): the whole invoice must not drive Cash below
+    // zero — a Withdraw line hands cash out, a Send line brings the
+    // transfer + fee share in. Refused before anything is saved.
+    var projectedCash = isCashPocket ? paidNow : 0.0;
+    final onPaid = allocPaidFor('online');
+    var onPaidUsed = 0.0;
+    for (final line in lines.where((l) => l.kind == 'online')) {
+      final isWithdraw = line.name.toLowerCase().contains('withdraw');
+      final txnAmt = line.txnAmount ?? line.price;
+      final fee = line.txnAmount != null
+          ? line.price
+          : onlineFeeFor(line.price, etRateFor('send'));
+      final feeShare = onlineFeeTotal > 0
+          ? roundMoney(onPaid * fee / onlineFeeTotal)
+          : 0.0;
+      onPaidUsed = roundMoney(onPaidUsed + feeShare);
+      // Udhar Send posts NO cash leg (fix 2); every other online line
+      // moves cash exactly like its own screen does.
+      if (pocket == 'Udhar' && !isWithdraw) continue;
+      projectedCash += isWithdraw
+          ? roundMoney(-txnAmt + feeShare)
+          : roundMoney(txnAmt + feeShare);
+    }
+    if (isCashPocket) projectedCash += allocPaidFor('load');
+    if (projectedCash < 0) _requireCash(-projectedCash);
+    // Udhar online Send (fix 2): the transfer the customer owes sits
+    // on their Khata on top of the invoice due (which only carries the
+    // fee). Stored on the invoice so a delete reverses it in full.
+    final onlineUdharExtra = pocket == 'Udhar'
+        ? lines
+              .where(
+                (l) =>
+                    l.kind == 'online' &&
+                    !l.name.toLowerCase().contains('withdraw'),
+              )
+              .fold(0.0, (a, l) => a + (l.txnAmount ?? l.price))
+        : 0.0;
     final number = nextInvoiceNumberForToday();
+    if (idempotencyKey != null && idempotencyKey.isNotEmpty) {
+      // Recorded synchronously, before the first await below, so a
+      // second tap in the same frame sees it and returns this number.
+      _invoiceSaveKeys[idempotencyKey] = number;
+    }
     final date = Ui.todayKey();
     final now = DateTime.now().millisecondsSinceEpoch;
-    final isCashPocket = pocket == 'Cash';
     // v1.1.0+9: the invoice carries BOTH shapes — `lines` (app) and
     // `items` (web) — so a sale deleted on either side finds its line,
     // its stock link and its money share without fuzzy matching.
@@ -2039,52 +2424,11 @@ class ShopStore extends ChangeNotifier {
       'total': totals.total,
       'paid': paidNow,
       'due': totals.due,
+      'udharExtra': roundMoney(onlineUdharExtra),
       'pocket': pocket,
       'date': date,
       'ts': now,
     });
-    // Groups for the Paid-now split (proportional to group totals).
-    // A 'custom' line is a free-text invoice-only line: it counts in the
-    // 'sales' group (money + profit, no stock, no order, no service
-    // created) exactly like the web v16b port.
-    double sumKind(String kind) =>
-        lines.where((l) => l.kind == kind).fold(0.0, (a, l) => a + l.total);
-    final prodTotal = sumKind('product') + sumKind('custom');
-    final prodProfit = lines
-        .where((l) => l.kind == 'product' || l.kind == 'custom')
-        .fold(0.0, (a, l) => a + l.total); // no buy cost stored: margin = price
-    final svcTotal = sumKind('service');
-    final printTotal = sumKind('printing');
-    final onlineFeeTotal = lines
-        .where((l) => l.kind == 'online')
-        .fold(0.0, (a, l) => a + (l.txnAmount != null ? l.price : l.total));
-    final rchTotal = sumKind('recharge');
-    final rchCommTotal = lines
-        .where((l) => l.kind == 'recharge')
-        .fold(0.0, (a, l) => a + rechargeCommissionFor(l.total));
-    final groups = <({String cat, double total, double profit})>[];
-    if (prodTotal > 0) {
-      groups.add((cat: 'sales', total: prodTotal, profit: prodProfit));
-    }
-    if (svcTotal > 0) {
-      groups.add((cat: 'services', total: svcTotal, profit: svcTotal));
-    }
-    if (printTotal > 0) {
-      groups.add((cat: 'printing', total: printTotal, profit: printTotal));
-    }
-    if (onlineFeeTotal > 0) {
-      groups.add((
-        cat: 'online',
-        total: onlineFeeTotal,
-        profit: onlineFeeTotal,
-      ));
-    }
-    if (rchTotal > 0) {
-      groups.add((cat: 'load', total: rchTotal, profit: rchCommTotal));
-    }
-    final alloc = allocPaid(groups, paidNow);
-    double allocPaidFor(String cat) =>
-        alloc.where((a) => a.cat == cat).firstOrNull?.paid ?? 0;
     // Sale records + stock / orders / to-dos / printing history.
     // Online + recharge lines get their sale records in their own
     // sections below (with ET- / RCH- ids) — not here, never twice.
@@ -2200,7 +2544,7 @@ class ShopStore extends ChangeNotifier {
       final txnAmt = line.txnAmount ?? line.price;
       final fee = line.txnAmount != null
           ? line.price
-          : onlineFeeFor(line.price, 10);
+          : onlineFeeFor(line.price, etRateFor('send'));
       final feeShare = onlineFeeTotal > 0
           ? (idx == onlineLines.length - 1
                 ? roundMoney(onPaid - onPaidUsed)
@@ -2213,8 +2557,12 @@ class ShopStore extends ChangeNotifier {
         fee: fee,
       );
       // Cash leg uses the PAID share of the fee (the rest is Udhar);
-      // the transfer leg itself always moves in full.
-      final cashLeg = isWithdraw
+      // the transfer leg itself always moves in full. Udhar Send posts
+      // NO cash leg (fix 2) — the customer paid nothing, so no Cash is
+      // invented; the transfer they owe sits in `udhar` + the Khata.
+      final cashLeg = pocket == 'Udhar' && !isWithdraw
+          ? 0.0
+          : isWithdraw
           ? roundMoney(-txnAmt + feeShare)
           : roundMoney(txnAmt + feeShare);
       final now2 = DateTime.now().millisecondsSinceEpoch;
@@ -2238,7 +2586,10 @@ class ShopStore extends ChangeNotifier {
         accountDelta: {provider: fx.accountDelta},
         profitDelta: fee,
         amount: txnAmt,
-        udhar: roundMoney(fee - feeShare),
+        // Udhar Send: the customer owes transfer + fee − paid share.
+        udhar: pocket == 'Udhar' && !isWithdraw
+            ? roundMoney(txnAmt + fee - feeShare)
+            : roundMoney(fee - feeShare),
         account: provider,
         pocket: provider,
         ref: 'ET-$recId',
@@ -2326,7 +2677,11 @@ class ShopStore extends ChangeNotifier {
         name: customer,
         phone: phone,
         address: address,
-        balanceDelta: totals.due,
+        // Udhar online Send (fix 2): the transfer owed rides on top of
+        // the invoice due (which only carries the fee) — Balance Due
+        // rises by transfer + fee, so a create+delete cycle can never
+        // drive it negative.
+        balanceDelta: roundMoney(totals.due + onlineUdharExtra),
         spentDelta: totals.total,
         payment: pocket,
       );
@@ -3239,10 +3594,31 @@ class ShopStore extends ChangeNotifier {
           )) {
             await deleteOrderLinks(o['id'] as String);
           }
+          // Fix 7 R2: collect the linked sale ids BEFORE removing the
+          // rows — a linked sale's money may sit on an SL- row (posted
+          // by an old self-heal backfill) instead of an invoiceNo row,
+          // and that row must go too, or the money survives.
+          final linkedSaleIds = col('sales')
+              .where(
+                (s) =>
+                    (s['invoice'] as String?) == number ||
+                    (s['invoiceNo'] as String?) == number,
+              )
+              .map((s) => s['id'] as String)
+              .toSet();
           await rmSalesWhere(
             (s) =>
                 (s['invoice'] as String?) == number ||
                 (s['invoiceNo'] as String?) == number,
+          );
+          await rmLedgerWhere(
+            (t) =>
+                linkedSaleIds.contains((t['recordId'] as String?) ?? '') ||
+                linkedSaleIds.contains(
+                  ((t['ref'] as String?) ?? '').startsWith('SL-')
+                      ? (t['ref'] as String).substring(3)
+                      : '',
+                ),
           );
           for (final j in List.of(
             col('printing').where((j) => (j['invoiceNo'] as String?) == number),
@@ -3263,7 +3639,10 @@ class ShopStore extends ChangeNotifier {
           await _reverseCustomer(
             (inv['customer'] as String?) ?? '',
             (inv['phone'] as String?) ?? '',
-            _num(inv, 'due'),
+            // Fix 2: the Udhar transfer owed rides on the invoice's
+            // udharExtra — reverse it too, or the Khata keeps +5,000
+            // after the invoice is gone.
+            roundMoney(_num(inv, 'due') + _num(inv, 'udharExtra')),
             _num(inv, 'total'),
           );
           await rm('invoices', inv['id'] as String);
@@ -3428,6 +3807,39 @@ class ShopStore extends ChangeNotifier {
         {
           final job = _byId('printing', id);
           if (job == null) break;
+          // Fix 7 R3: when the job came from an invoice, its line must
+          // leave the invoice too (share of the invoice's printing
+          // group row reversed, bill shrunk) — otherwise the invoice
+          // keeps charging for a deleted print.
+          final jobInvNo = (job['invoiceNo'] as String?) ?? '';
+          if (jobInvNo.isNotEmpty) {
+            final inv = _findInvoice(jobInvNo);
+            if (inv != null) {
+              final jobAmt = _num(job, 'amount') != 0
+                  ? _num(job, 'amount')
+                  : _num(job, 'total');
+              await _reverseInvoiceLineShare(inv, {
+                'type': 'printing',
+                'desc':
+                    (job['desc'] as String?) ?? (job['ptype'] as String?) ?? '',
+                'amount': jobAmt,
+              });
+              // The invoice line also created a Pending order + to-do
+              // for this job — remove those with it.
+              final jobName =
+                  (job['desc'] as String?) ?? (job['ptype'] as String?) ?? '';
+              for (final o in List.of(
+                col('orders').where(
+                  (o) =>
+                      (o['invoiceNo'] as String?) == jobInvNo &&
+                      ((o['service'] as String?) ?? '') == jobName &&
+                      (_num(o, 'total') - jobAmt).abs() < 0.01,
+                ),
+              )) {
+                await deleteOrderLinks(o['id'] as String);
+              }
+            }
+          }
           // The job's money may sit on the PRT- row (canonical) or on
           // an SL- row posted for its sale record by an old self-heal
           // backfill — remove both, or the SL- row survives as a stuck
@@ -3444,6 +3856,8 @@ class ShopStore extends ChangeNotifier {
             return saleIds.any((s) => ref == 'SL-$s');
           }
 
+          // Exact ref first (fix 7 R6): the PRT- row is the canonical
+          // one; the fuzzy sale-link fallback stays for legacy rows.
           await rmLedgerWhere(isJobRow);
           await rmSalesWhere(
             (s) => s['printJobId'] == id || s['id'] == 'PRT-$id',
@@ -4631,17 +5045,53 @@ class ShopStore extends ChangeNotifier {
       final comm = _num(x, 'profit');
       final network = (x['network'] as String?) ?? '';
       if (amt <= 0 || network.isEmpty) continue;
-      final payment = (x['payment'] as String?) ?? 'Cash';
+      // Fix 7 R4: rebuild the paid share from the invoice (pocket +
+      // allocPaid), exactly as createInvoice posts it. Invoice recharge
+      // lines carry kind 'recharge' — matching 'load' alone silently
+      // skipped every rebuild. No invoice, or no recharge lines on it:
+      // skip, with no cash fallback.
+      var paidShare = amt;
+      var payment = (x['payment'] as String?) ?? 'Cash';
+      if (rchInvNo.isNotEmpty) {
+        final rchInv = _findInvoice(rchInvNo);
+        if (rchInv == null) continue;
+        final rchLines = _invLines(rchInv)
+            .where(
+              (l) =>
+                  (l['kind'] as String?) == 'recharge' ||
+                  (l['kind'] as String?) == 'load',
+            )
+            .toList();
+        if (rchLines.isEmpty) continue;
+        final rchTotal = rchLines.fold(0.0, (a, l) => a + _num(l, 'total'));
+        final rchGroups = <({String cat, double total, double profit})>[
+          (
+            cat: 'load',
+            total: rchTotal,
+            profit: rchLines.fold(
+              0.0,
+              (a, l) => a + rechargeCommissionFor(_num(l, 'total')),
+            ),
+          ),
+        ];
+        final rchAlloc = allocPaid(rchGroups, _num(rchInv, 'paid'));
+        final ldPaid = rchAlloc.firstOrNull?.paid ?? 0;
+        paidShare = rchTotal > 0 ? roundMoney(ldPaid * amt / rchTotal) : 0;
+        payment = (rchInv['pocket'] as String?) ?? payment;
+      }
       final isCash = payment == 'Cash';
       await _postLedger(
         kind: 'load_sell',
         cat: 'load',
         date: (x['date'] as String?) ?? Ui.todayKey(),
-        cashDelta: isCash ? amt : 0,
-        accountDelta: isCash || payment == 'Udhar' ? const {} : {payment: amt},
+        cashDelta: isCash ? paidShare : 0,
+        accountDelta: isCash || payment == 'Udhar'
+            ? const {}
+            : {payment: paidShare},
         loadDelta: {network: -roundMoney(amt - comm)},
         profitDelta: comm,
         amount: amt,
+        udhar: roundMoney(amt - paidShare),
         company: network,
         pocket: payment,
         ref: x['id'] as String,
@@ -4828,7 +5278,41 @@ class ShopStore extends ChangeNotifier {
     return const JsonEncoder.withIndent('  ').convert(data);
   }
 
-  Future<void> restoreJson(String jsonText) async {
+  /// True when a restore was applied locally but its Firestore push
+  /// did not land (offline at restore time). The next sign-in re-pushes
+  /// it (see [init]) — an offline restore wins on the next sign-in
+  /// instead of silently staying local-only (fix 3).
+  bool get restorePending => profile['restorePending'] == true;
+
+  /// Pushes every local collection + the profile doc to Firestore in
+  /// batched commits. Tombstoned ids are deleted on the server, never
+  /// re-pushed. Returns true only when the whole push landed.
+  Future<bool> _pushAllToFirestore() async {
+    if (!_online) return false;
+    try {
+      for (final c in kCollections) {
+        await _pushCollectionBatch(c, col(c));
+        final tombstoned = _deletedIds.toList();
+        if (tombstoned.isNotEmpty) {
+          await _deleteCollectionBatch(c, tombstoned);
+        }
+      }
+      await _saveProfileDoc();
+      return true;
+    } catch (_) {
+      lastSyncFailed = true;
+      return false;
+    }
+  }
+
+  /// Restores a backup (see [exportJson]). Returns true only after the
+  /// Firestore push lands (fix 3) — the UI must not report success
+  /// before that. When offline, the restore still applies locally and
+  /// is flagged [restorePending], so the next sign-in pushes it and it
+  /// wins over the server copy. Tombstones are respected: rows deleted
+  /// before the backup was taken stay deleted (they are dropped locally
+  /// AND deleted on the server, never pushed back).
+  Future<bool> restoreJson(String jsonText) async {
     final data = jsonDecode(jsonText) as Map<String, dynamic>;
     if (data['profile'] is Map) {
       profile = Map<String, dynamic>.from(data['profile'] as Map);
@@ -4861,30 +5345,22 @@ class ShopStore extends ChangeNotifier {
         final rows = (data[c] as List)
             .map((e) => Map<String, dynamic>.from(e as Map))
             .toList();
-        // Replace local lists; push to Firestore when signed in + ready.
-        // Tombstoned rows are dropped locally AND deleted on the server
-        // — the old code pushed them back, resurrecting deleted data.
+        // Replace local lists. Tombstoned rows are dropped locally AND
+        // deleted on the server by the push below — the old code pushed
+        // them back, resurrecting deleted data.
         _cols[c] = rows
             .where((row) => !_deletedIds.contains(row['id'] as String?))
             .toList();
-        if (_online) {
-          for (final row in rows) {
-            final id = row['id'] as String? ?? newId(c);
-            try {
-              if (_deletedIds.contains(id)) {
-                await _ref(c).doc(id).delete();
-              } else {
-                await _ref(c).doc(id).set(_firestoreSafe(row));
-              }
-            } catch (_) {
-              lastSyncFailed = true;
-            }
-          }
-        }
       }
     }
+    var pushed = true;
+    if (_online) {
+      pushed = await _pushAllToFirestore();
+    }
+    profile['restorePending'] = !pushed;
     await _saveProfileDoc();
     await moneySelfHeal();
     notifyListeners();
+    return pushed;
   }
 }

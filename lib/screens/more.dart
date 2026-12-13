@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -689,7 +690,7 @@ Future<void> showAddCashDialog(BuildContext context, ShopStore store) async {
   final amount = TextEditingController();
   final note = TextEditingController();
   var pocket = 'Cash';
-  var date = DateTime.now();
+  var date = Ui.nowPk();
   final ok = await showDialog<bool>(
     context: context,
     builder: (ctx) => StatefulBuilder(
@@ -738,7 +739,7 @@ Future<void> showAddCashDialog(BuildContext context, ShopStore store) async {
                         context: ctx,
                         initialDate: date,
                         firstDate: DateTime(2024),
-                        lastDate: DateTime.now(),
+                        lastDate: Ui.nowPk(),
                       );
                       if (picked != null) setD(() => date = picked);
                     },
@@ -826,7 +827,7 @@ class _MonthlyShopExpensesPageState extends State<MonthlyShopExpensesPage> {
       monthKey,
     );
     // Last 3 months (including this one), newest first.
-    final now = DateTime.now();
+    final now = Ui.nowPk();
     final months = [
       for (var i = 0; i < 3; i++)
         Ui.monthKey(DateTime(now.year, now.month - i, 1)),
@@ -1115,7 +1116,7 @@ class PrintingPage extends StatefulWidget {
 
 class _PrintingPageState extends State<PrintingPage> {
   // Phase 4.1 — date filter for the daily summary + jobs list.
-  DateTime _date = DateTime.now();
+  DateTime _date = Ui.nowPk();
   String _q = '';
   String _groupFilter = 'All';
 
@@ -1507,19 +1508,16 @@ class OnlinePage extends StatefulWidget {
 
 class _OnlinePageState extends State<OnlinePage> {
   // Phase 4.1 — date filter for the transactions history.
-  DateTime _date = DateTime.now();
+  DateTime _date = Ui.nowPk();
 
   @override
   Widget build(BuildContext context) {
     final store = widget.store ?? _store(context);
-    // Phase 4 rates live in money['onlineRates'] (send 10 / withdraw 20
-    // per Rs 1,000 by default — same for UBL / Bank of Khyber, editable
-    // here and in Settings).
-    final rates = Map<String, dynamic>.from(
-      (store.money['onlineRates'] as Map?) ?? {'send': 10.0, 'withdraw': 20.0},
-    );
-    final send = (rates['send'] as num?)?.toDouble() ?? 10;
-    final withdraw = (rates['withdraw'] as num?)?.toDouble() ?? 20;
+    // Fix 4 — ONE fee store (etRates): Send 10 / Withdraw 20 per
+    // Rs 1,000 by default, editable here and in Settings. The legacy
+    // money['onlineRates'] map is no longer read anywhere.
+    final send = store.etRateFor('send');
+    final withdraw = store.etRateFor('withdraw');
     final dateKey = Ui.dateKeyOf(_date);
     final txns = store.rowsOn('etxns', dateKey);
     return StorePage(
@@ -1626,12 +1624,9 @@ class _OnlinePageState extends State<OnlinePage> {
                               text: send.toStringAsFixed(0),
                             ),
                             onSubmitted: (v) async {
-                              final r = Map<String, dynamic>.from(
-                                (store.money['onlineRates'] as Map?) ?? {},
+                              await store.setEtRates(
+                                send: double.tryParse(v) ?? send,
                               );
-                              r['send'] = double.tryParse(v) ?? send;
-                              store.money['onlineRates'] = r;
-                              await store.saveProfile();
                               setState(() {});
                             },
                           ),
@@ -1645,12 +1640,9 @@ class _OnlinePageState extends State<OnlinePage> {
                               text: withdraw.toStringAsFixed(0),
                             ),
                             onSubmitted: (v) async {
-                              final r = Map<String, dynamic>.from(
-                                (store.money['onlineRates'] as Map?) ?? {},
+                              await store.setEtRates(
+                                withdraw: double.tryParse(v) ?? withdraw,
                               );
-                              r['withdraw'] = double.tryParse(v) ?? withdraw;
-                              store.money['onlineRates'] = r;
-                              await store.saveProfile();
                               setState(() {});
                             },
                           ),
@@ -1735,8 +1727,8 @@ class ReportsPage extends StatefulWidget {
 }
 
 class _ReportsPageState extends State<ReportsPage> {
-  DateTime _from = DateTime.now().subtract(const Duration(days: 30));
-  DateTime _to = DateTime.now();
+  DateTime _from = Ui.nowPk().subtract(const Duration(days: 30));
+  DateTime _to = Ui.nowPk();
   String _customer = '';
   String _payment = '';
   final _customerCtrl = TextEditingController();
@@ -1745,7 +1737,7 @@ class _ReportsPageState extends State<ReportsPage> {
       '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
 
   void _preset(String name) {
-    final now = DateTime.now();
+    final now = Ui.nowPk();
     setState(() {
       switch (name) {
         case 'Today':
@@ -1824,7 +1816,7 @@ class _ReportsPageState extends State<ReportsPage> {
                       context: context,
                       initialDate: _to,
                       firstDate: DateTime(2024),
-                      lastDate: DateTime.now(),
+                      lastDate: Ui.nowPk(),
                     );
                     if (d != null) {
                       setState(() {
@@ -1846,7 +1838,7 @@ class _ReportsPageState extends State<ReportsPage> {
                         context: context,
                         initialDate: _from,
                         firstDate: DateTime(2024),
-                        lastDate: DateTime.now(),
+                        lastDate: Ui.nowPk(),
                       );
                       if (d != null) setState(() => _from = d);
                     },
@@ -1861,7 +1853,7 @@ class _ReportsPageState extends State<ReportsPage> {
                         context: context,
                         initialDate: _to,
                         firstDate: _from,
-                        lastDate: DateTime.now(),
+                        lastDate: Ui.nowPk(),
                       );
                       if (d != null) setState(() => _to = d);
                     },
@@ -1897,7 +1889,10 @@ class _ReportsPageState extends State<ReportsPage> {
               onChanged: (v) => setState(() => _payment = v ?? ''),
             ),
             const SizedBox(height: 16),
-            _stat('Revenue (turnover)', sum('amount')),
+            // Fix 9 — Revenue vs Turnover split: Revenue = real sales
+            // only; Turnover = Load + Online + Cash In moved (ledger).
+            _stat('Revenue (real sales)', store.revenueInRange(from, to)),
+            _stat('Turnover (money moved)', store.turnoverInRange(from, to)),
             _stat('Profit (earned)', sum('profit')),
             _stat('Expenses', expensesInRange),
             _stat('Net (profit − expenses)', sum('profit') - expensesInRange),
@@ -2054,6 +2049,11 @@ class _SettingsPageState extends State<SettingsPage> {
   late TextEditingController _address;
   late TextEditingController _phone;
   late TextEditingController _tagline;
+  // Fix 8 — Clear All safety: the wipe button stays disabled until a
+  // backup was exported in this session, or the user ticks the
+  // "wipe WITHOUT a backup" box.
+  bool _backupDownloaded = false;
+  bool _wipeWithoutBackup = false;
 
   @override
   void didChangeDependencies() {
@@ -2397,6 +2397,9 @@ class _SettingsPageState extends State<SettingsPage> {
                     text: 'Afzal E Services Shop backup',
                   ),
                 );
+                // Fix 8 — exporting a backup unlocks the Clear All
+                // button below (backup-first gate).
+                if (mounted) setState(() => _backupDownloaded = true);
               },
               icon: const Icon(Icons.backup),
               label: const Text('Backup — Export JSON'),
@@ -2411,8 +2414,18 @@ class _SettingsPageState extends State<SettingsPage> {
                 );
                 if (pasted == null || pasted.isEmpty) return;
                 try {
-                  await store.restoreJson(pasted);
-                  if (mounted) Ui.snack(context, 'Backup restored.');
+                  // Fix 3 — restore returns true only after the push
+                  // lands; offline it is saved locally and retried on
+                  // the next sign-in.
+                  final ok = await store.restoreJson(pasted);
+                  if (!mounted) return;
+                  Ui.snack(
+                    context,
+                    ok
+                        ? 'Backup restored.'
+                        : 'Restore saved locally — will finish when you '
+                              'are back online.',
+                  );
                 } catch (e) {
                   if (mounted) Ui.snack(context, 'Restore failed: $e');
                 }
@@ -2435,36 +2448,95 @@ class _SettingsPageState extends State<SettingsPage> {
               style: TextStyle(fontSize: 12),
             ),
             const SizedBox(height: 8),
+            // Fix 8 — backup-first gate: the wipe button stays disabled
+            // until a backup was exported above, or the user ticks the
+            // "wipe WITHOUT a backup" box.
+            CheckboxListTile(
+              value: _wipeWithoutBackup,
+              onChanged: (v) => setState(() => _wipeWithoutBackup = v ?? false),
+              title: const Text(
+                'Wipe WITHOUT a backup — I understand everything will '
+                'be gone',
+              ),
+              controlAffinity: ListTileControlAffinity.leading,
+              contentPadding: EdgeInsets.zero,
+            ),
             OutlinedButton.icon(
-              onPressed: () async {
-                final ok = await showDialog<bool>(
-                  context: context,
-                  builder: (ctx) => AlertDialog(
-                    title: const Text('Clear all shop data?'),
-                    content: const Text(
-                      'This deletes ALL shop data everywhere — sales, '
-                      'invoices, expenses, print jobs, load and online '
-                      'records — and it cannot be undone. Export a backup '
-                      'first if you need one.',
-                    ),
-                    actions: [
-                      TextButton(
-                        onPressed: () => Navigator.pop(ctx, false),
-                        child: const Text('Cancel'),
-                      ),
-                      FilledButton(
-                        onPressed: () => Navigator.pop(ctx, true),
-                        child: const Text('Clear everything'),
-                      ),
-                    ],
-                  ),
-                );
-                if (ok != true) return;
-                await store.clearAllShopData();
-                if (context.mounted) {
-                  Ui.snack(context, 'All shop data cleared.');
-                }
-              },
+              onPressed: !_backupDownloaded && !_wipeWithoutBackup
+                  ? null
+                  : () async {
+                      final ok = await showDialog<bool>(
+                        context: context,
+                        builder: (ctx) => AlertDialog(
+                          title: const Text('Clear all shop data?'),
+                          content: const Text(
+                            'This deletes ALL shop data everywhere — '
+                            'sales, invoices, expenses, print jobs, load '
+                            'and online records — and it cannot be '
+                            'undone. Export a backup first if you need '
+                            'one.',
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx, false),
+                              child: const Text('Cancel'),
+                            ),
+                            FilledButton(
+                              onPressed: () => Navigator.pop(ctx, true),
+                              child: const Text('Clear everything'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (ok != true) return;
+                      if (!context.mounted) return;
+                      // Fix 8 — Firebase password re-auth: while signed
+                      // in, the wipe needs the account password typed
+                      // again (never stored). Offline (no signed-in
+                      // user) there is no server to wipe, so the local
+                      // wipe goes ahead after the gate + confirm above.
+                      final user = FirebaseAuth.instance.currentUser;
+                      if (user != null && user.email != null) {
+                        final password = await Ui.textPrompt(
+                          context,
+                          title: 'Confirm with your password',
+                          label: 'Firebase account password',
+                          obscure: true,
+                        );
+                        if (password == null || password.isEmpty) return;
+                        try {
+                          await user.reauthenticateWithCredential(
+                            EmailAuthProvider.credential(
+                              email: user.email!,
+                              password: password,
+                            ),
+                          );
+                        } on FirebaseAuthException {
+                          if (context.mounted) {
+                            Ui.snack(
+                              context,
+                              'Wrong password — nothing was cleared.',
+                            );
+                          }
+                          return;
+                        }
+                      }
+                      final cleared = await store.clearAllShopData();
+                      if (!context.mounted) return;
+                      if (cleared) {
+                        setState(() {
+                          _backupDownloaded = false;
+                          _wipeWithoutBackup = false;
+                        });
+                        Ui.snack(context, 'All shop data cleared.');
+                      } else {
+                        Ui.snack(
+                          context,
+                          'Clear failed — the server still has your data. '
+                          'Try again when you are back online.',
+                        );
+                      }
+                    },
               icon: const Icon(Icons.delete_forever),
               label: const Text('Clear all shop data'),
             ),

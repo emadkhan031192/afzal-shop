@@ -12,6 +12,7 @@ import 'core/theme.dart';
 import 'data/store.dart';
 import 'screens/money.dart';
 import 'screens/more.dart';
+import 'screens/price_check.dart';
 import 'widgets/date_filter.dart';
 import 'widgets/store_scope.dart';
 import 'screens/orders.dart';
@@ -695,13 +696,56 @@ class _HomeScreenState extends State<HomeScreen> {
   // Phase 4.1 + v16 port — date filter for the money boxes, the
   // category rows, the chart and the recent invoices. Cash / Load /
   // Online balances stay LIVE; only the dated figures follow this date.
-  DateTime _date = DateTime.now();
+  // The date is a Pakistan date (v16.1c).
+  DateTime _date = Ui.nowPk();
 
   /// This month's UNPAID monthly shop expenses (the amount the
   /// "With expenses" view subtracts). The store returns the total
   /// unpaid amount for the month as a double.
   double _unpaidThisMonth(ShopStore store) =>
       store.unpaidMonthlyShopExpenses(Ui.monthKey());
+
+  /// One-tap print preset (fix 10a): [qty] × the live Services List
+  /// price, Cash, Walk-in. A zero price means the rate was never set —
+  /// nothing is sold silently.
+  Future<void> _quickPrintPreset(
+    BuildContext context,
+    ShopStore store,
+    String serviceName,
+    int qty,
+  ) async {
+    final rate = store.printRateForService(serviceName);
+    if (rate <= 0) {
+      Ui.snack(
+        context,
+        'Set the $serviceName price on the Printing tab first.',
+      );
+      return;
+    }
+    await store.quickPrint(
+      type: serviceName,
+      pages: qty,
+      amount: rate * qty,
+      source: 'Dashboard preset',
+    );
+    if (context.mounted) {
+      Ui.snack(context, '$serviceName ×$qty — ${rs(rate * qty)} added.');
+    }
+  }
+
+  /// Close Day (fix 10a): snapshots today's close. A second tap the
+  /// same day reports that the day is already closed.
+  Future<void> _closeDay(BuildContext context, ShopStore store) async {
+    final rec = await store.closeDay();
+    if (!context.mounted) return;
+    Ui.snack(
+      context,
+      rec == null
+          ? 'Today is already closed.'
+          : 'Day closed — Cash ${rs((rec['closing'] as num).toDouble())}, '
+                'Total ${rs((rec['totalMoney'] as num).toDouble())}.',
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -772,6 +816,9 @@ class _HomeScreenState extends State<HomeScreen> {
               DateFilterBar(
                 dateKey: dateKey,
                 onPick: (d) => setState(() => _date = d),
+                // v16.1d: the Dashboard label carries the current PKT
+                // time next to today's date.
+                showTime: true,
               ),
               const SizedBox(height: 8),
               Row(
@@ -850,6 +897,59 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
           ),
         ),
+        // Price Check (v1.1.0+10): scan a product to see its selling
+        // price only. After login, on Home — never on the Login screen.
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+          child: SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: () =>
+                  pushStorePage(context, store, PriceCheckPage(store: store)),
+              icon: const Icon(Icons.qr_code_scanner),
+              label: const Text('📷 Price Check — scan to see selling price'),
+            ),
+          ),
+        ),
+        // Counter speed (web v16.1e fix 10a): one-tap print presets.
+        // Prices read live from the Services List; Cash, Walk-in.
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Quick Print — one tap',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final (label, name, qty) in [
+                        ('🖨️ Photocopy ×1', 'Photocopy', 1),
+                        ('🖨️ Photocopy ×5', 'Photocopy', 5),
+                        ('🖨️ Photocopy ×10', 'Photocopy', 10),
+                        ('🎨 Colour ×1', 'Color Printing L', 1),
+                        ('🎨 Colour ×5', 'Color Printing L', 5),
+                        ('🪪 Passport ×1', 'Passport size photo', 1),
+                      ])
+                        ActionChip(
+                          label: Text(label),
+                          onPressed: () =>
+                              _quickPrintPreset(context, store, name, qty),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
         // Total Money hero — tap for the breakdown.
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -926,13 +1026,20 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: OutlinedButton.icon(
-              onPressed: () => showAddCashDialog(context, store),
-              icon: const Icon(Icons.add, size: 18),
-              label: const Text('Add Cash'),
-            ),
+          child: Row(
+            children: [
+              OutlinedButton.icon(
+                onPressed: () => showAddCashDialog(context, store),
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text('Add Cash'),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: () => _closeDay(context, store),
+                icon: const Icon(Icons.nightlight_round, size: 18),
+                label: const Text('Close Day'),
+              ),
+            ],
           ),
         ),
         // Pockets — one row each, tappable.
@@ -1386,7 +1493,7 @@ class _RevenueChartCard extends StatelessWidget {
     final maxDay = days.fold<double>(1, (m, e) => e.amount > m ? e.amount : m);
     // Per-day profit follows the view, same rule as the dashboard card.
     // Build the 7 day keys (oldest first) to match last7DaysRevenue.
-    final now = DateTime.now();
+    final now = Ui.nowPk();
     final keys = [
       for (var d = 6; d >= 0; d--)
         Ui.dateKeyOf(now.subtract(Duration(days: d))),

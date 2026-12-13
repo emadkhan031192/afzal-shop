@@ -110,7 +110,7 @@ class _LoadPageState extends State<LoadPage> {
   String? _buyError;
   String? _sellError;
   // Phase 4.1 — date filter for the End-of-Day Summary + Load history.
-  DateTime _date = DateTime.now();
+  DateTime _date = Ui.nowPk();
 
   @override
   void dispose() {
@@ -231,6 +231,8 @@ class _LoadPageState extends State<LoadPage> {
                 ),
               ],
             ),
+            const SizedBox(height: 8),
+            Ui.amountChips(_invested, onPick: () => setState(() {})),
             if (preview != null)
               Padding(
                 padding: const EdgeInsets.only(top: 8),
@@ -300,6 +302,8 @@ class _LoadPageState extends State<LoadPage> {
               decoration: Ui.dec('Load Sold Today (Rs)'),
               onChanged: (_) => setState(() {}),
             ),
+            const SizedBox(height: 8),
+            Ui.amountChips(_sold, onPick: () => setState(() {})),
             const SizedBox(height: 8),
             TextField(
               controller: _commission,
@@ -478,11 +482,10 @@ class _OnlineAccountsPageState extends State<OnlineAccountsPage> {
   Widget build(BuildContext context) {
     final store = widget.store ?? _store(context);
     final accounts = store.col('onlineAccounts');
-    final rates = Map<String, dynamic>.from(
-      (store.money['onlineRates'] as Map?) ?? {'send': 10.0, 'withdraw': 20.0},
-    );
-    final sendRate = (rates['send'] as num?)?.toDouble() ?? 10;
-    final withdrawRate = (rates['withdraw'] as num?)?.toDouble() ?? 20;
+    // ONE fee store (fix 4): the rates come from etRates — the same
+    // pair the invoice lines and Quick Sale read.
+    final sendRate = store.etRateFor('send');
+    final withdrawRate = store.etRateFor('withdraw');
     final amount = double.tryParse(_amount.text) ?? 0;
     final fee = _kind == 'deposit'
         ? 0.0
@@ -600,6 +603,8 @@ class _OnlineAccountsPageState extends State<OnlineAccountsPage> {
                 decoration: Ui.dec('Amount (Rs)'),
                 onChanged: (_) => setState(() {}),
               ),
+              const SizedBox(height: 8),
+              Ui.amountChips(_amount, onPick: () => setState(() {})),
               if (amount > 0)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
@@ -789,6 +794,12 @@ class _InvoicePageState extends State<InvoicePage> {
   // invoice is saved as Walk-in (no name/phone stored anywhere).
   bool _saveCustomer = true;
   String? _error;
+  // Fix 6 — double-save guard: one key per form save, regenerated
+  // after each successful save, so a double-tap on Save / Save+Print /
+  // WhatsApp posts the invoice once; _saving disables the buttons
+  // while the save is in flight.
+  bool _saving = false;
+  String _saveKey = ShopStore.newId('save');
 
   ShopStore get store => widget.store ?? _store(context);
 
@@ -1099,7 +1110,8 @@ class _InvoicePageState extends State<InvoicePage> {
     final buf = StringBuffer()
       ..writeln('Afzal E Services — Invoice $number')
       ..writeln(
-        'Date: ${Ui.todayKey()} · Customer: ${_customer.text.trim().isEmpty ? 'Walk-in' : _customer.text.trim()}',
+        // v16.1d: Text invoice date + current PKT time.
+        'Date: ${Ui.todayKey()} · ${Ui.pkTimeStr()} · Customer: ${_customer.text.trim().isEmpty ? 'Walk-in' : _customer.text.trim()}',
       )
       ..writeln('--------------------------------');
     for (final l in _effectiveLines) {
@@ -1132,7 +1144,8 @@ class _InvoicePageState extends State<InvoicePage> {
       'Near NADRA, Garhi Kapoora,',
       'Mardan',
       '03161185662',
-      Ui.todayKey(),
+      // v16.1d: thermal receipt date + current PKT time (22 chars).
+      '${Ui.todayKey()} ${Ui.pkTimeStr()}',
       '=' * w,
       'Inv: $number',
       'Pay: $_pocket',
@@ -1225,17 +1238,23 @@ class _InvoicePageState extends State<InvoicePage> {
   }
 
   Future<void> _save({bool andPrint = false, bool whatsapp = false}) async {
+    if (_saving) return;
+    _saving = true;
     setState(() => _error = null);
     if (_lines.isEmpty) {
-      setState(() => _error = 'Add at least one line first.');
+      setState(() {
+        _error = 'Add at least one line first.';
+        _saving = false;
+      });
       return;
     }
     if (_paidNow > _total + 0.01) {
-      setState(
-        () => _error =
+      setState(() {
+        _error =
             'Paid now (${rs(_paidNow)}) is more than the total '
-            '(${rs(_total)}).',
-      );
+            '(${rs(_total)}).';
+        _saving = false;
+      });
       return;
     }
     try {
@@ -1255,6 +1274,7 @@ class _InvoicePageState extends State<InvoicePage> {
         customer: keepCustomer ? _customer.text.trim() : '',
         phone: keepCustomer ? _phone.text.trim() : '',
         address: keepCustomer ? _address.text.trim() : '',
+        idempotencyKey: _saveKey,
       );
       if (!mounted) return;
       final customer = keepCustomer ? _customer.text.trim() : '';
@@ -1267,6 +1287,8 @@ class _InvoicePageState extends State<InvoicePage> {
         _lines.clear();
         _paid.clear();
         _discount = 0;
+        // Fresh key for the next invoice — this one's key is spent.
+        _saveKey = ShopStore.newId('save');
       });
       Ui.snack(
         context,
@@ -1304,6 +1326,8 @@ class _InvoicePageState extends State<InvoicePage> {
       setState(() => _error = e.message);
     } catch (e) {
       setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
     }
   }
 
@@ -1583,7 +1607,8 @@ class _InvoicePageState extends State<InvoicePage> {
                   _pocket,
                   style: const TextStyle(fontWeight: FontWeight.bold),
                 ),
-                Text(Ui.todayKey()),
+                // v16.1d: receipt date + current PKT time.
+                Text('${Ui.todayKey()} · ${Ui.pkTimeStr()}'),
               ],
             ),
           ],
@@ -2009,7 +2034,7 @@ class _InvoicePageState extends State<InvoicePage> {
               children: [
                 Expanded(
                   child: FilledButton.icon(
-                    onPressed: () => _save(),
+                    onPressed: _saving ? null : () => _save(),
                     icon: const Icon(Icons.receipt_long),
                     label: const Text('Save Invoice'),
                   ),
@@ -2017,7 +2042,7 @@ class _InvoicePageState extends State<InvoicePage> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: OutlinedButton.icon(
-                    onPressed: () => _save(andPrint: true),
+                    onPressed: _saving ? null : () => _save(andPrint: true),
                     icon: const Icon(Icons.print, size: 18),
                     label: const Text('Save + Print'),
                   ),
@@ -2025,7 +2050,7 @@ class _InvoicePageState extends State<InvoicePage> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: OutlinedButton.icon(
-                    onPressed: () => _save(whatsapp: true),
+                    onPressed: _saving ? null : () => _save(whatsapp: true),
                     icon: const Icon(Icons.message, size: 18),
                     label: const Text('WhatsApp'),
                   ),
@@ -2269,6 +2294,10 @@ class QuickServiceFormPage extends StatefulWidget {
 class _QuickServiceFormPageState extends State<QuickServiceFormPage> {
   String? _service;
   final _qty = TextEditingController(text: '1');
+  // Fix 6 — one key per save, regenerated after each successful save,
+  // so a double-tap posts the sale once.
+  bool _saving = false;
+  String _saveKey = ShopStore.newId('save');
 
   ShopStore get store => widget.store;
 
@@ -2321,24 +2350,33 @@ class _QuickServiceFormPageState extends State<QuickServiceFormPage> {
           ),
           const SizedBox(height: 12),
           FilledButton(
-            onPressed: _service == null || qty <= 0
+            onPressed: _service == null || qty <= 0 || _saving
                 ? null
                 : () async {
-                    await store.createSale({
-                      'type': 'service',
-                      'desc': _service,
-                      'customer': '',
-                      'phone': '',
-                      'amount': total,
-                      'profit': total,
-                      'qty': qty,
-                      'payment': 'Cash',
-                      'date': Ui.todayKey(),
-                      'ts': DateTime.now().millisecondsSinceEpoch,
-                    });
+                    _saving = true;
+                    setState(() {});
+                    try {
+                      await store.createSale({
+                        'type': 'service',
+                        'desc': _service,
+                        'customer': '',
+                        'phone': '',
+                        'amount': total,
+                        'profit': total,
+                        'qty': qty,
+                        'payment': 'Cash',
+                        'date': Ui.todayKey(),
+                        'ts': DateTime.now().millisecondsSinceEpoch,
+                      }, idempotencyKey: _saveKey);
+                    } finally {
+                      if (mounted) setState(() => _saving = false);
+                    }
                     if (!mounted) return;
                     Ui.snack(context, 'Service sale saved — ${rs(total)}.');
-                    setState(() => _qty.text = '1');
+                    setState(() {
+                      _qty.text = '1';
+                      _saveKey = ShopStore.newId('save');
+                    });
                   },
             child: const Text('Save'),
           ),
@@ -2368,6 +2406,9 @@ class _QuickProductFormPageState extends State<QuickProductFormPage> {
   String? _productId;
   String _payment = 'Cash';
   String? _error;
+  // Fix 6 — one key per save, regenerated after each successful save.
+  bool _saving = false;
+  String _saveKey = ShopStore.newId('save');
 
   ShopStore get store => widget.store;
 
@@ -2415,7 +2456,44 @@ class _QuickProductFormPageState extends State<QuickProductFormPage> {
     );
   }
 
+  /// Scan-Enter (fix 10a): pressing Enter in the search box selects
+  /// AND saves at once — qty 1, Cash — when the typed text is an exact
+  /// code or leaves a single hit. Anything else just filters the list.
+  Future<void> _submitSearch() async {
+    final q = _search.text.trim();
+    if (q.isEmpty) return;
+    final upper = q.toUpperCase();
+    final exact = store
+        .col('stock')
+        .where(
+          (p) =>
+              (p['code'] as String?)?.toUpperCase() == upper ||
+              (p['imei'] as String?) == q,
+        )
+        .toList();
+    final matches = store.col('stock').where((p) {
+      final lq = q.toLowerCase();
+      return (p['name'] as String? ?? '').toLowerCase().contains(lq) ||
+          (p['code'] as String? ?? '').toLowerCase().contains(lq);
+    }).toList();
+    final hit = exact.isNotEmpty
+        ? exact.first
+        : (matches.length == 1 ? matches.first : null);
+    if (hit == null) {
+      setState(() {});
+      return;
+    }
+    setState(() {
+      _productId = hit['id'] as String?;
+      _search.text = hit['name'] as String? ?? '';
+      _qty.text = '1';
+      _payment = 'Cash';
+    });
+    await _save();
+  }
+
   Future<void> _save() async {
+    if (_saving) return;
     final p = _product;
     if (p == null) {
       setState(() => _error = 'Pick a product first.');
@@ -2447,24 +2525,31 @@ class _QuickProductFormPageState extends State<QuickProductFormPage> {
     if (_payment != 'Cash' && _payment != 'Udhar') {
       await store.addOnlineAccount(_payment);
     }
-    await store.createSale({
-      'type': 'product',
-      'desc': p['name'],
-      'customer': '',
-      'phone': '',
-      'amount': tp.turnover,
-      'profit': tp.profit,
-      'qty': qty,
-      'payment': _payment,
-      'productId': p['id'],
-      'date': Ui.todayKey(),
-      'ts': DateTime.now().millisecondsSinceEpoch,
-    });
-    await store.adjustStock(p['id'] as String, -qty, sold: true);
+    _saving = true;
+    setState(() {});
+    try {
+      await store.createSale({
+        'type': 'product',
+        'desc': p['name'],
+        'customer': '',
+        'phone': '',
+        'amount': tp.turnover,
+        'profit': tp.profit,
+        'qty': qty,
+        'payment': _payment,
+        'productId': p['id'],
+        'date': Ui.todayKey(),
+        'ts': DateTime.now().millisecondsSinceEpoch,
+      }, idempotencyKey: _saveKey);
+      await store.adjustStock(p['id'] as String, -qty, sold: true);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
     if (!mounted) return;
     setState(() {
       _error = null;
       _qty.text = '1';
+      _saveKey = ShopStore.newId('save');
     });
     Ui.snack(
       context,
@@ -2496,9 +2581,11 @@ class _QuickProductFormPageState extends State<QuickProductFormPage> {
                 child: TextField(
                   controller: _search,
                   onChanged: (_) => setState(() {}),
+                  onSubmitted: (_) => _submitSearch(),
+                  textInputAction: TextInputAction.search,
                   decoration: Ui.dec(
                     'Search product / code',
-                    hint: 'Type name or AES-1001…',
+                    hint: 'Type name or AES-1001… (Enter = save at once)',
                   ),
                 ),
               ),
@@ -2600,6 +2687,9 @@ class QuickPrintFormPage extends StatefulWidget {
 class _QuickPrintFormPageState extends State<QuickPrintFormPage> {
   String? _service;
   final _qty = TextEditingController(text: '1');
+  // Fix 6 — one key per save, regenerated after each successful save.
+  bool _saving = false;
+  String _saveKey = ShopStore.newId('save');
 
   ShopStore get store => widget.store;
 
@@ -2659,39 +2749,48 @@ class _QuickPrintFormPageState extends State<QuickPrintFormPage> {
           ),
           const SizedBox(height: 12),
           FilledButton(
-            onPressed: _service == null || qty <= 0
+            onPressed: _service == null || qty <= 0 || _saving
                 ? null
                 : () async {
                     final date = Ui.todayKey();
                     final now = DateTime.now().millisecondsSinceEpoch;
-                    await store.createSale({
-                      'type': 'printing',
-                      'desc': '$_service × $qty',
-                      'customer': '',
-                      'phone': '',
-                      'amount': total,
-                      'profit': total,
-                      'qty': qty,
-                      'payment': 'Cash',
-                      'date': date,
-                      'ts': now,
-                    });
-                    await store.add('printing', {
-                      'ptype': _service,
-                      'desc': '$_service × $qty',
-                      'pages': qty,
-                      'customer': '',
-                      'phone': '',
-                      'kind': 'small',
-                      'status': 'Done',
-                      'payment': 'Cash',
-                      'amount': total,
-                      'date': date,
-                      'ts': now,
-                    });
+                    _saving = true;
+                    setState(() {});
+                    try {
+                      await store.createSale({
+                        'type': 'printing',
+                        'desc': '$_service × $qty',
+                        'customer': '',
+                        'phone': '',
+                        'amount': total,
+                        'profit': total,
+                        'qty': qty,
+                        'payment': 'Cash',
+                        'date': date,
+                        'ts': now,
+                      }, idempotencyKey: _saveKey);
+                      await store.add('printing', {
+                        'ptype': _service,
+                        'desc': '$_service × $qty',
+                        'pages': qty,
+                        'customer': '',
+                        'phone': '',
+                        'kind': 'small',
+                        'status': 'Done',
+                        'payment': 'Cash',
+                        'amount': total,
+                        'date': date,
+                        'ts': now,
+                      });
+                    } finally {
+                      if (mounted) setState(() => _saving = false);
+                    }
                     if (!mounted) return;
                     Ui.snack(context, 'Printing sale saved — ${rs(total)}.');
-                    setState(() => _qty.text = '1');
+                    setState(() {
+                      _qty.text = '1';
+                      _saveKey = ShopStore.newId('save');
+                    });
                   },
             child: const Text('Save'),
           ),
@@ -2730,8 +2829,9 @@ class _QuickTxnFormPageState extends State<QuickTxnFormPage> {
     _amount.addListener(_syncAutoFee);
   }
 
-  /// Keep the fee field on the auto value (Send 10 / Withdraw 20 per
-  /// Rs 1,000) until the user edits it by hand.
+  /// Keep the fee field on the auto value (the shop's ONE online rate
+  /// store, etRates — Send 10 / Withdraw 20 per Rs 1,000 by default)
+  /// until the user edits it by hand.
   void _syncAutoFee() {
     if (_feeEdited) return;
     final auto = _autoFee.toStringAsFixed(0);
@@ -2752,7 +2852,9 @@ class _QuickTxnFormPageState extends State<QuickTxnFormPage> {
   double get _amountValue => double.tryParse(_amount.text) ?? 0;
 
   double get _autoFee {
-    final rate = _kind == 'withdraw' ? 20.0 : 10.0;
+    // ONE fee store (fix 4): the auto fee reads etRates, never a
+    // hardcoded pair.
+    final rate = store.etRateFor(_kind);
     return onlineFeeFor(_amountValue, rate);
   }
 
@@ -2820,11 +2922,13 @@ class _QuickTxnFormPageState extends State<QuickTxnFormPage> {
             onChanged: (_) => setState(() {}),
           ),
           const SizedBox(height: 8),
+          Ui.amountChips(_amount, onPick: () => setState(() {})),
+          const SizedBox(height: 8),
           TextField(
             controller: _fee,
             keyboardType: TextInputType.number,
             decoration: Ui.dec(
-              'Fee (Rs) — auto ${_kind == 'send' ? '10' : '20'} / 1,000',
+              'Fee (Rs) — auto ${store.etRateFor(_kind).toStringAsFixed(0)} / 1,000',
             ),
             onChanged: (_) => setState(() => _feeEdited = true),
           ),
@@ -2954,6 +3058,8 @@ class _QuickLoadFormPageState extends State<QuickLoadFormPage> {
             onChanged: (_) => setState(() {}),
           ),
           const SizedBox(height: 8),
+          Ui.amountChips(_sold, onPick: () => setState(() {})),
+          const SizedBox(height: 8),
           TextField(
             controller: _commission,
             keyboardType: TextInputType.number,
@@ -3033,7 +3139,12 @@ class InvoicesPage extends StatefulWidget {
 class _InvoicesPageState extends State<InvoicesPage> {
   final _q = TextEditingController();
   // Phase 4.1 — date filter (default today).
-  DateTime _date = DateTime.now();
+  DateTime _date = Ui.nowPk();
+  // v16.1b — month view: the boxes are MONTH totals but the table is
+  // TODAY only. The toggle shows the whole month; every row is
+  // clickable: tap it and the date filter jumps to that day. Picking a
+  // date (or Today) leaves month view and shows that day.
+  bool _monthView = false;
 
   @override
   void dispose() {
@@ -3046,16 +3157,34 @@ class _InvoicesPageState extends State<InvoicesPage> {
     final store = widget.store ?? _store(context);
     final q = _q.text.toLowerCase();
     final dateKey = Ui.dateKeyOf(_date);
+    final monthKey = Ui.monthKey();
+    final monthInvoices = store
+        .col('invoices')
+        .where((i) => ((i['date'] as String?) ?? '').startsWith(monthKey))
+        .toList();
     final rows =
-        store.col('invoices').where((i) {
-          if ((i['date'] as String?) != dateKey) return false;
-          if (q.isEmpty) return true;
-          return ((i['number'] as String?) ?? '').toLowerCase().contains(q) ||
-              ((i['customer'] as String?) ?? '').toLowerCase().contains(q) ||
-              ((i['date'] as String?) ?? '').contains(q);
-        }).toList()..sort(
-          (a, b) => ((b['ts'] as num?) ?? 0).compareTo((a['ts'] as num?) ?? 0),
-        );
+        (_monthView
+              ? monthInvoices
+              : store.col('invoices').where((i) {
+                  if ((i['date'] as String?) != dateKey) return false;
+                  if (q.isEmpty) return true;
+                  return ((i['number'] as String?) ?? '')
+                          .toLowerCase()
+                          .contains(q) ||
+                      ((i['customer'] as String?) ?? '').toLowerCase().contains(
+                        q,
+                      ) ||
+                      ((i['date'] as String?) ?? '').contains(q);
+                }).toList())
+          ..sort((a, b) {
+            if (_monthView) {
+              final byDate = ((b['date'] as String?) ?? '').compareTo(
+                (a['date'] as String?) ?? '',
+              );
+              if (byDate != 0) return byDate;
+            }
+            return ((b['ts'] as num?) ?? 0).compareTo((a['ts'] as num?) ?? 0);
+          });
     return ListenableBuilder(
       listenable: store,
       builder: (_, _) => Scaffold(
@@ -3066,7 +3195,78 @@ class _InvoicesPageState extends State<InvoicesPage> {
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
               child: DateFilterBar(
                 dateKey: dateKey,
-                onPick: (d) => setState(() => _date = d),
+                onPick: (d) => setState(() {
+                  _date = d;
+                  _monthView = false;
+                }),
+              ),
+            ),
+            // Month boxes — v16.1b: dynamic range label, tap to open
+            // the month list.
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+              child: Row(
+                children: [
+                  for (final (label, value, color) in [
+                    (
+                      'Month Revenue · ${Ui.monthRangeLabel()}',
+                      store.monthRevenue(),
+                      ShopTheme.navy,
+                    ),
+                    (
+                      'Month Turnover · ${Ui.monthRangeLabel()}',
+                      store.monthTurnover(),
+                      const Color(0xFF7C3AED),
+                    ),
+                    (
+                      'Month Profit · ${Ui.monthRangeLabel()}',
+                      store.monthProfit(),
+                      ShopTheme.green,
+                    ),
+                  ])
+                    Expanded(
+                      child: InkWell(
+                        onTap: () => setState(() => _monthView = true),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Card(
+                          margin: const EdgeInsets.symmetric(horizontal: 2),
+                          child: Padding(
+                            padding: const EdgeInsets.all(8),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  label,
+                                  style: const TextStyle(fontSize: 11),
+                                ),
+                                Text(
+                                  rs(value),
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    color: color,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  onPressed: () => setState(() => _monthView = !_monthView),
+                  child: Text(
+                    _monthView
+                        ? 'Showing this month\'s sales (${monthInvoices.length}) — tap a row to jump to that day. Show today only ↑'
+                        : 'Show this month\'s sales (${monthInvoices.length}) ↓ — the boxes above are this month\'s totals; the list below is today only.',
+                  ),
+                ),
               ),
             ),
             Padding(
@@ -3084,7 +3284,9 @@ class _InvoicesPageState extends State<InvoicesPage> {
               child: rows.isEmpty
                   ? Ui.empty(
                       q.isEmpty
-                          ? 'No invoices on this date'
+                          ? _monthView
+                                ? 'No invoices this month'
+                                : 'No invoices on this date'
                           : 'No invoices match this search on this date.',
                     )
                   : ListView.builder(
@@ -3092,12 +3294,20 @@ class _InvoicesPageState extends State<InvoicesPage> {
                       itemBuilder: (ctx, i) {
                         final inv = rows[i];
                         final due = (inv['due'] as num?)?.toDouble() ?? 0;
+                        // v16.1d: each row shows its saved time under
+                        // its date; no saved time → date only.
+                        final savedTime = Ui.pkTimeOfTs(
+                          (inv['ts'] as num?)?.toInt(),
+                        );
+                        final dateText = savedTime.isEmpty
+                            ? (inv['date'] as String? ?? '')
+                            : '${inv['date'] ?? ''} · $savedTime';
                         return ListTile(
                           leading: const Icon(Icons.receipt_long),
                           title: Text(inv['number'] as String? ?? ''),
                           subtitle: Text(
                             '${inv['customer'] ?? 'Walk-in'} · '
-                            '${inv['date'] ?? ''} · ${inv['pocket'] ?? ''}',
+                            '$dateText · ${inv['pocket'] ?? ''}',
                           ),
                           trailing: Row(
                             mainAxisSize: MainAxisSize.min,
@@ -3137,7 +3347,14 @@ class _InvoicesPageState extends State<InvoicesPage> {
                               ),
                             ],
                           ),
-                          onTap: () => _showInvoice(context, store, inv),
+                          onTap: _monthView
+                              ? () => setState(() {
+                                  _date = Ui.dateOfKey(
+                                    (inv['date'] as String?) ?? dateKey,
+                                  );
+                                  _monthView = false;
+                                })
+                              : () => _showInvoice(context, store, inv),
                         );
                       },
                     ),
@@ -3191,7 +3408,8 @@ class _InvoicesPageState extends State<InvoicesPage> {
             children: [
               Text('Customer: ${inv['customer'] ?? 'Walk-in'}'),
               Text(
-                'Date: ${inv['date'] ?? ''} · Pocket: ${inv['pocket'] ?? ''}',
+                // v16.1d: saved invoice date + current PKT time.
+                'Date: ${inv['date'] ?? ''} · ${Ui.pkTimeStr()} · Pocket: ${inv['pocket'] ?? ''}',
               ),
               const Divider(),
               ...lines.map((l) {
@@ -3378,6 +3596,7 @@ class CustomerProfilePage extends StatelessWidget {
                                 context,
                                 title: 'Pay Udhar — collect payment',
                                 initial: due,
+                                fullAmount: due,
                               );
                               if (amt == null) return;
                               final remaining = await store.payUdhar(

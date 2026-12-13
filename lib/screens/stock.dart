@@ -24,6 +24,9 @@ class _StockScreenState extends State<StockScreen> {
   String _q = '';
   String _cat = 'All';
   bool _showDead = false;
+  // Fix 10a — true after pressing Enter with an exact-code match:
+  // the list shows only that code until the query changes.
+  bool _exactCode = false;
 
   ShopStore get store => widget.store;
 
@@ -253,13 +256,19 @@ class _StockScreenState extends State<StockScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // Fix 10a — Stock code search: name / brand / code. Pressing Enter
+    // narrows the list to the exact code (a scanned code jumps straight
+    // to its product); any other text keeps filtering as you type.
     var list = store.col('stock').where((p) {
       if (_cat != 'All' && p['category'] != _cat) return false;
       if (_q.isEmpty) return true;
-      return (p['name'] as String? ?? '').toLowerCase().contains(
-            _q.toLowerCase(),
-          ) ||
-          (p['code'] as String? ?? '').toLowerCase().contains(_q.toLowerCase());
+      if (_exactCode) {
+        return (p['code'] as String? ?? '').toLowerCase() == _q.toLowerCase();
+      }
+      final q = _q.toLowerCase();
+      return (p['name'] as String? ?? '').toLowerCase().contains(q) ||
+          (p['brand'] as String? ?? '').toLowerCase().contains(q) ||
+          (p['code'] as String? ?? '').toLowerCase().contains(q);
     }).toList();
     if (_showDead) list = store.deadStock();
     final low = store.lowStock();
@@ -269,8 +278,25 @@ class _StockScreenState extends State<StockScreen> {
           Padding(
             padding: const EdgeInsets.all(12),
             child: TextField(
-              onChanged: (v) => setState(() => _q = v),
-              decoration: Ui.dec('Search stock…', hint: 'Name or AES-1001'),
+              onChanged: (v) => setState(() {
+                _q = v;
+                _exactCode = false;
+              }),
+              onSubmitted: (v) => setState(() {
+                _q = v;
+                _exactCode = store
+                    .col('stock')
+                    .any(
+                      (p) =>
+                          (p['code'] as String? ?? '').toLowerCase() ==
+                          v.toLowerCase(),
+                    );
+              }),
+              textInputAction: TextInputAction.search,
+              decoration: Ui.dec(
+                'Search stock…',
+                hint: 'Name, brand or AES-1001 (Enter = exact code)',
+              ),
             ),
           ),
           SingleChildScrollView(

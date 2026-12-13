@@ -59,6 +59,9 @@ class _SellScreenState extends State<SellScreen> {
   // "Save this customer permanently" — ticked by default; untick for a
   // one-time walk-in customer whose details should NOT be kept.
   bool _saveCustomer = true;
+  // Fix 6 — double-save guard: the Save button is disabled while a
+  // save is in flight, so a double-tap cannot post the cart twice.
+  bool _saving = false;
   // Filled when a suggestion is tapped: balance due / total spent / last
   // visit of the matched permanent customer.
   String? _customerInfo;
@@ -299,6 +302,17 @@ class _SellScreenState extends State<SellScreen> {
   }
 
   Future<void> _saveSale() async {
+    if (_saving) return;
+    _saving = true;
+    setState(() {});
+    try {
+      await _saveSaleInner();
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _saveSaleInner() async {
     if (_cart.isEmpty) {
       Ui.snack(context, 'Cart is empty.');
       return;
@@ -741,7 +755,7 @@ class _SellScreenState extends State<SellScreen> {
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
-                    onPressed: _saveSale,
+                    onPressed: _saving ? null : _saveSale,
                     icon: const Icon(Icons.check),
                     label: const Text('Save Sale'),
                   ),

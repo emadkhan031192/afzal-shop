@@ -31,7 +31,7 @@ class _ServicesScreenState extends State<ServicesScreen> {
 
   List<Map<String, dynamic>> get _todos {
     final today = Ui.todayKey();
-    final tmr = DateTime.now().add(const Duration(days: 1));
+    final tmr = Ui.nowPk().add(const Duration(days: 1));
     final tomorrowKey =
         '${tmr.year}-${tmr.month.toString().padLeft(2, '0')}-${tmr.day.toString().padLeft(2, '0')}';
     return store.col('todos').where((t) {

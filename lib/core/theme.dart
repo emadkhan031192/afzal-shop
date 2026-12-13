@@ -68,11 +68,49 @@ class ShopTheme {
 
 /// Small shared UI helpers.
 class Ui {
+  // --- Pakistan time (Asia/Karachi, UTC+5, no DST) — v16.1c ---
+  // The device clock is the source (phone clock, set from internet /
+  // network time); it is read in Asia/Karachi, never UTC, never the
+  // device zone. A fixed +5h offset is correct for PKT — no timezone
+  // package is needed.
+  static const _pktOffset = Duration(hours: 5);
+
+  /// The current instant read as a Pakistan wall-clock time.
+  static DateTime nowPk() => DateTime.now().toUtc().add(_pktOffset);
+
+  /// The Pakistan calendar date ('yyyy-MM-dd') of [instant] (defaults
+  /// to now). A sale at 02:00 PKT 13 Dec is dated 2026-12-13; one at
+  /// 22:00 PKT 12 Dec stays 2026-12-12.
+  static String pkDateKeyOf([DateTime? instant]) =>
+      dateKeyOf((instant ?? DateTime.now()).toUtc().add(_pktOffset));
+
   static String dateKeyOf(DateTime d) =>
       '${d.year}-${d.month.toString().padLeft(2, '0')}-'
       '${d.day.toString().padLeft(2, '0')}';
 
-  static String todayKey() => dateKeyOf(DateTime.now());
+  static String todayKey() => pkDateKeyOf();
+
+  /// 12-hour PKT clock, e.g. '12:03 AM', '02:30 PM'.
+  static String pkTimeStr([DateTime? instant]) {
+    final p = (instant ?? DateTime.now()).toUtc().add(_pktOffset);
+    final h12 = p.hour % 12 == 0 ? 12 : p.hour % 12;
+    final mm = p.minute.toString().padLeft(2, '0');
+    final ap = p.hour < 12 ? 'AM' : 'PM';
+    return '$h12:$mm $ap';
+  }
+
+  /// PKT time of a saved epoch-ms timestamp (a sale's own time), or ''
+  /// when there is none — never an invented time.
+  static String pkTimeOfTs(int? ts) {
+    if (ts == null || ts <= 0) return '';
+    return pkTimeStr(DateTime.fromMillisecondsSinceEpoch(ts, isUtc: true));
+  }
+
+  /// '13 Dec 2026 · 12:03 AM' — date + current PKT time (v16.1d).
+  static String pkDateTimeLabel([DateTime? instant]) {
+    final p = (instant ?? DateTime.now()).toUtc().add(_pktOffset);
+    return '${displayDate(dateKeyOf(p))} · ${pkTimeStr(p)}';
+  }
 
   /// '2026-12-10' → DateTime (falls back to today on bad input).
   static DateTime dateOfKey(String ymd) {
@@ -85,7 +123,7 @@ class Ui {
         return DateTime(y, m, d);
       }
     }
-    return DateTime.now();
+    return nowPk();
   }
 
   static bool isTodayKey(String ymd) => ymd == todayKey();
@@ -112,14 +150,56 @@ class Ui {
   }
 
   static String monthKey([DateTime? d]) {
-    final n = d ?? DateTime.now();
+    final n = d ?? nowPk();
     return '${n.year}-${n.month.toString().padLeft(2, '0')}';
+  }
+
+  /// 'This month (1–13 Dec)' — the dynamic month range for the Sales
+  /// month boxes (v16.1b). [todayKey] defaults to today's PKT date.
+  static String monthRangeLabel([String? todayKey]) {
+    final t = todayKey ?? Ui.todayKey();
+    const months = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    final d = dateOfKey(t);
+    return 'This month (1–${d.day} ${months[d.month - 1]})';
   }
 
   static String fmtDate(String ymd) => ymd; // stored as yyyy-MM-dd already
 
   static InputDecoration dec(String label, {String? hint}) =>
       InputDecoration(labelText: label, hintText: hint);
+
+  /// Amount chips (web v16.1e fix 10a): Rs 100 / 200 / 500 / 1000
+  /// quick amounts for the money forms. Tapping one fills [controller]
+  /// and calls [onPick] so the form's live preview updates.
+  static Widget amountChips(
+    TextEditingController controller, {
+    required VoidCallback onPick,
+  }) => Wrap(
+    spacing: 8,
+    children: [
+      for (final v in [100, 200, 500, 1000])
+        ActionChip(
+          label: Text('Rs $v'),
+          onPressed: () {
+            controller.text = '$v';
+            onPick();
+          },
+        ),
+    ],
+  );
 
   static Widget empty(String text) => Padding(
     padding: const EdgeInsets.all(24),
@@ -138,6 +218,7 @@ class Ui {
     String? initial,
     String label = 'Value',
     TextInputType keyboard = TextInputType.text,
+    bool obscure = false,
   }) async {
     final c = TextEditingController(text: initial ?? '');
     final v = await showDialog<String>(
@@ -147,6 +228,7 @@ class Ui {
         content: TextField(
           controller: c,
           keyboardType: keyboard,
+          obscureText: obscure,
           decoration: dec(label),
           autofocus: true,
         ),
@@ -169,6 +251,9 @@ class Ui {
     BuildContext context, {
     required String title,
     double initial = 0,
+    // Fix 10a: when set, a "Full (Rs X)" chip fills the whole amount
+    // (Pay Udhar).
+    double? fullAmount,
   }) async {
     final c = TextEditingController(
       text: initial == 0 ? '' : initial.toStringAsFixed(0),
@@ -177,11 +262,36 @@ class Ui {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(title),
-        content: TextField(
-          controller: c,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: dec('Amount (Rs)'),
-          autofocus: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: c,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              decoration: dec('Amount (Rs)'),
+              autofocus: true,
+            ),
+            const SizedBox(height: 8),
+            // Fix 10a amount chips: Rs 100 / 200 / 500 / 1000.
+            Wrap(
+              spacing: 8,
+              children: [
+                if (fullAmount != null && fullAmount > 0)
+                  ActionChip(
+                    label: Text('Full (Rs ${fullAmount.toStringAsFixed(0)})'),
+                    onPressed: () => c.text = fullAmount.toStringAsFixed(0),
+                  ),
+                for (final amt in [100, 200, 500, 1000])
+                  ActionChip(
+                    label: Text('Rs $amt'),
+                    onPressed: () => c.text = '$amt',
+                  ),
+              ],
+            ),
+          ],
         ),
         actions: [
           TextButton(
